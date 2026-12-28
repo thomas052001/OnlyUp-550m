@@ -154,5 +154,25 @@ namespace ParkourTraps.Traps
         }
 
         protected override bool IsTrapHazardActive() => _isHazardActive;
+
+        protected override Vector3 ComputeKnockbackDirection(GameObject playerObj, Collider hitCollider)
+        {
+            // 往玩家來向反方向（退後）強力彈飛，避免踩到尖刺反而被往前彈過關
+            Vector3 playerBack = -playerObj.transform.forward;
+            playerBack.y = 0f;
+            if (playerBack.sqrMagnitude > 0.001f) playerBack.Normalize();
+
+            Vector3 away = playerObj.transform.position - transform.position;
+            away.y = 0f;
+            Vector3 awayNorm = away.sqrMagnitude > 0.001f ? away.normalized : playerBack;
+
+            // 若 away 方向與玩家前進方向同向（代表玩家跨到尖刺後半部才踩到），則完全改以 playerBack 往回彈
+            float forwardDot = Vector3.Dot(awayNorm, -playerBack);
+            Vector3 dir = forwardDot > 0.15f
+                ? playerBack
+                : (playerBack * 0.70f + awayNorm * 0.30f);
+
+            return dir.sqrMagnitude > 0.001f ? dir.normalized : -transform.forward;
+        }
     }
 }

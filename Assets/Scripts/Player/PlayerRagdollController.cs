@@ -36,14 +36,14 @@ namespace ParkourTraps.Player
         [SerializeField] private Collider[] ragdollColliders;
 
         [Header("Impulse Tuning (Anti-Explosion Clamps)")]
-        [Tooltip("Maximum impulse magnitude applied when entering ragdoll directly (e.g., Laser) so joints never stretch.")]
-        [SerializeField] private float maxRagdollPushForce = 8.0f;
+        [Tooltip("Maximum impulse magnitude applied when entering ragdoll directly (e.g., Laser) so strong knockback is preserved without joint explosion.")]
+        [SerializeField] private float maxRagdollPushForce = 20.0f;
 
-        [Tooltip("Maximum speed cap when inheriting knockback velocity into ragdoll rigidbodies (prevents joint explosion).")]
-        [SerializeField] private float maxInheritedRagdollSpeed = 10.0f;
+        [Tooltip("Maximum speed cap when inheriting knockback velocity into ragdoll rigidbodies (allows strong landmine/log launches without joint explosion).")]
+        [SerializeField] private float maxInheritedRagdollSpeed = 22.0f;
 
         [Tooltip("Upward lift fraction relative to push force when entering ragdoll.")]
-        [SerializeField] private float upwardLiftFactor = 0.35f;
+        [SerializeField] private float upwardLiftFactor = 0.42f;
 
         [Tooltip("Mild random tumble torque applied to hips/chest so character collapses naturally.")]
         [SerializeField] private float randomTorqueStrength = 3.5f;
@@ -55,8 +55,8 @@ namespace ParkourTraps.Player
         [SerializeField] private float maxAngularVelocity = 12f;
 
         [Header("Recovery Settings")]
-        [Tooltip("Seconds before automatically recovering from ragdoll. Set <= 0 to disable auto recovery.")]
-        [SerializeField] private float autoRecoverDelay = 3.0f;
+        [Tooltip("Seconds before automatically recovering from ragdoll (1.2~1.5s for punchy tumble punishment). Set <= 0 to disable auto recovery.")]
+        [SerializeField] private float autoRecoverDelay = 1.35f;
 
         [Tooltip("Whether recovery teleports back to SpawnPoint or stands up where the hips landed.")]
         [SerializeField] private RecoveryMode recoveryMode = RecoveryMode.TeleportToSpawnPoint;
@@ -124,6 +124,7 @@ namespace ParkourTraps.Player
         private Coroutine _pendingRagdollRoutine;
         private PlayerKnockbackReceiver _knockbackReceiver;
         private ThirdPersonParkourController _parkourController;
+        private PlayerRespawnHandler _respawnHandler;
 
         // Smooth ragdoll -> get-up pose blend state
         private bool _isBlendingRagdollPose;
@@ -159,14 +160,23 @@ namespace ParkourTraps.Player
         private bool _hasMantleTrig;
         private bool _hasNextIdleTrig;
 
+        /// <summary>Global testing God Mode flag (toggled via G key in CheckpointDebugTeleporter). Blocks all trap knockback, ragdoll, and KillZone death.</summary>
+        public static bool IsGlobalGodModeActive { get; set; }
+
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+        private static void ResetStaticGodMode()
+        {
+            IsGlobalGodModeActive = false;
+        }
+
         /// <summary>True from EnterRagdoll until RecoverFromRagdoll completes.</summary>
         public bool IsRagdollActive { get; private set; }
 
         /// <summary>True while smoothly blending ragdoll bones and playing the Ragdoll Get Up animation.</summary>
         public bool IsGettingUp { get; private set; }
 
-        /// <summary>True while in ragdoll mode, standing up from ragdoll, or during the post-recovery immunity buffer.</summary>
-        public bool IsKnockbackImmune => IsRagdollActive || IsGettingUp || _postRecoveryImmunityTimer > 0f;
+        /// <summary>True while in God Mode, ragdoll mode, standing up from ragdoll, or during the post-recovery immunity buffer.</summary>
+        public bool IsKnockbackImmune => IsGlobalGodModeActive || IsRagdollActive || IsGettingUp || _postRecoveryImmunityTimer > 0f;
 
         /// <summary>True when a knockback-to-ragdoll delayed transition is already queued.</summary>
         public bool HasPendingRagdoll => _pendingRagdollRoutine != null;
@@ -220,6 +230,12 @@ namespace ParkourTraps.Player
 
             if (allowManualResetKey && IsManualResetPressed())
             {
+                // 若角色掛載 PlayerRespawnHandler，R 鍵重生統一交由 PlayerRespawnHandler 傳送到最新存檔點，避免被覆蓋回起點
+                if (_respawnHandler != null)
+                {
+                    return;
+                }
+
                 if (IsRagdollActive)
                 {
                     RecoverFromRagdoll();
@@ -278,7 +294,7 @@ namespace ParkourTraps.Player
         /// </summary>
         public void ScheduleRagdollAfterKnockback(float delaySeconds, float inheritVelocityScale, Vector3 fallbackDirection)
         {
-            if (IsKnockbackImmune || _pendingRagdollRoutine != null)
+            if (IsGlobalGodModeActive || IsKnockbackImmune || _pendingRagdollRoutine != null)
                 return;
 
             if (delaySeconds <= 0.001f)
@@ -344,7 +360,7 @@ namespace ParkourTraps.Player
         /// </summary>
         public void EnterRagdoll(Vector3 hitDirection, float pushForce)
         {
-            if (IsRagdollActive)
+            if (IsGlobalGodModeActive || IsRagdollActive)
                 return;
 
             CancelPendingRagdoll();
@@ -848,6 +864,57 @@ namespace ParkourTraps.Player
         }
 
         /// <summary>
+        /// Cleanly exits ragdoll physics and restores Animator/movement scripts without moving the root,
+        /// allowing PlayerRespawnHandler.Respawn() to teleport directly to the active checkpoint.
+        /// </summary>
+        public void ExitRagdollForRespawn()
+        {
+            CancelPendingRagdoll();
+            CancelGetUpAnimation();
+
+            if (!IsRagdollActive)
+            {
+                return;
+            }
+
+            SetRagdollPhysicsState(false);
+            RestoreInitialPoses();
+
+            if (targetAnimator != null)
+            {
+                targetAnimator.enabled = true;
+                targetAnimator.Rebind();
+                targetAnimator.Update(0f);
+            }
+
+            if (characterController != null)
+            {
+                characterController.enabled = true;
+            }
+
+            if (scriptsToDisable != null)
+            {
+                for (int i = 0; i < scriptsToDisable.Length; i++)
+                {
+                    if (scriptsToDisable[i] != null && scriptsToDisable[i] != this)
+                    {
+                        scriptsToDisable[i].enabled = true;
+                    }
+                }
+            }
+
+            if (_knockbackReceiver != null)
+            {
+                _knockbackReceiver.ResetKnockback();
+            }
+
+            IsRagdollActive = false;
+            _ragdollTimer = 0f;
+            _postRecoveryImmunityTimer = Mathf.Max(0f, postRagdollKnockbackImmunity);
+            onRecoverFromRagdoll?.Invoke();
+        }
+
+        /// <summary>
         /// Immediately teleports the player back to SpawnPoint (also recovers from ragdoll or cancels get-up if active).
         /// </summary>
         public void TeleportToSpawn()
@@ -913,7 +980,12 @@ namespace ParkourTraps.Player
 
         private void GetSpawnPose(out Vector3 pos, out Quaternion rot)
         {
-            if (spawnPoint != null)
+            if (_respawnHandler != null)
+            {
+                pos = _respawnHandler.CurrentRespawnPosition;
+                rot = _respawnHandler.CurrentRespawnRotation;
+            }
+            else if (spawnPoint != null)
             {
                 pos = spawnPoint.position;
                 rot = spawnPoint.rotation;
@@ -1052,6 +1124,7 @@ namespace ParkourTraps.Player
         {
             _knockbackReceiver = GetComponent<PlayerKnockbackReceiver>();
             _parkourController = GetComponent<ThirdPersonParkourController>();
+            _respawnHandler = GetComponent<PlayerRespawnHandler>();
             if (characterController == null) characterController = GetComponent<CharacterController>();
             if (targetAnimator == null) targetAnimator = GetComponentInChildren<Animator>();
 

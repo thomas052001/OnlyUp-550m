@@ -1172,8 +1172,8 @@ MonoBehaviour:
   groundHorizontalDrag: 8
   groundSnapSuppressDuration: 0.25
   stopThreshold: 0.15
-  maxHorizontalSpeed: 24
-  maxUpwardSpeed: 14
+  maxHorizontalSpeed: 32
+  maxUpwardSpeed: 18
   enableDebugLog: 1
   onKnockbackApplied:
     m_PersistentCalls:
@@ -1221,13 +1221,13 @@ MonoBehaviour:
   - {fileID: 1082022870454342409}
   - {fileID: 1678083526320770599}
   - {fileID: 4162848030936905984}
-  maxRagdollPushForce: 8
-  maxInheritedRagdollSpeed: 10
-  upwardLiftFactor: 0.35
+  maxRagdollPushForce: 20
+  maxInheritedRagdollSpeed: 22
+  upwardLiftFactor: 0.42
   randomTorqueStrength: 3.5
   maxDepenetrationVelocity: 4.5
   maxAngularVelocity: 12
-  autoRecoverDelay: 3
+  autoRecoverDelay: 1.35
   recoveryMode: 1
   spawnPoint: {fileID: 0}
   allowManualResetKey: 1

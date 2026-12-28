@@ -74,12 +74,12 @@ MonoBehaviour:
   m_Name: 
   m_EditorClassIdentifier: Assembly-CSharp::ParkourTraps.Traps.LaserBarrierTrap
   hitMode: 0
-  horizontalKnockbackForce: 12
-  upwardKnockbackForce: 7.5
+  horizontalKnockbackForce: 18
+  upwardKnockbackForce: 11
   triggerCooldown: 0.6
   enableRagdollAfterKnockback: 0
   ragdollDelayAfterKnockback: 0.2
-  ragdollInheritVelocityScale: 0.65
+  ragdollInheritVelocityScale: 0.8
   enableDebugLog: 1
   onPlayerTriggered:
     m_PersistentCalls:
@@ -88,7 +88,7 @@ MonoBehaviour:
     m_PersistentCalls:
       m_Calls: []
   triggerRagdollOnHit: 1
-  ragdollPushForce: 4.5
+  ragdollPushForce: 14.5
   useTimedCycle: 1
   activeDuration: 2.6
   inactiveDuration: 1.6

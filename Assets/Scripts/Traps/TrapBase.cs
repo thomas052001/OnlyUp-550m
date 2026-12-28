@@ -109,6 +109,12 @@ namespace ParkourTraps.Traps
 
         protected void ApplyStandardHitResponse(GameObject playerObj, Vector3 direction, float horizForce, float upForce)
         {
+            // 無敵模式（God Mode）：完全免疫所有陷阱的擊飛、扣血、重生與布娃娃觸發
+            if (PlayerRagdollController.IsGlobalGodModeActive)
+            {
+                return;
+            }
+
             PlayerRagdollController ragdoll = playerObj.GetComponentInParent<PlayerRagdollController>();
 
             // Ragdoll immunity rule: completely ignore knockback & duplicate ragdoll while ragdolled or in post-recovery immunity

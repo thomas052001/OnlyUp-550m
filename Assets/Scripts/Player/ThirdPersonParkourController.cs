@@ -230,6 +230,9 @@ namespace ParkourTraps.Player
         // Goal / Victory state
         private bool _isVictory;
 
+        /// <summary>True when external game flow (StartScreen / Finished UI) locks movement and jump input.</summary>
+        public bool ExternalControlsLocked { get; set; }
+
         // Cached animator parameter availability so missing params never spam console warnings
         private int _speedHash;
         private int _groundedHash;
@@ -464,7 +467,7 @@ namespace ParkourTraps.Player
                 _standUpMoveRampTimer = Mathf.Max(0f, _standUpMoveRampTimer - dt);
             }
 
-            bool controlsLocked = _isHardLandingStunned || _isVictory || isGettingUp;
+            bool controlsLocked = _isHardLandingStunned || _isVictory || isGettingUp || ExternalControlsLocked;
 
             // Update Coyote Time
             if (_isGrounded && !controlsLocked)

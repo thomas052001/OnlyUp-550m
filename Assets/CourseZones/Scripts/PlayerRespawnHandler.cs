@@ -1,5 +1,7 @@
 using UnityEngine;
 using UnityEngine.Events;
+using UnityEngine.Serialization;
+using OnlyUp;
 using ParkourTraps.Player;
 
 /// <summary>
@@ -12,6 +14,10 @@ public class PlayerRespawnHandler : MonoBehaviour
     [Tooltip("Optional initial spawn point. If left empty, the player's starting position and rotation are recorded.")]
     [SerializeField] private Transform initialSpawnPoint;
 
+    [Tooltip("Allow pressing R key at any time to respawn at the last triggered intermediate checkpoint (or start if none reached).")]
+    [FormerlySerializedAs("enableRespawnHotkey")]
+    [SerializeField] private bool allowManualRespawnHotkey = true;
+
     [Header("Optional VFX")]
     [Tooltip("Optional VFX prefab spawned at the player's respawn point when Respawn() runs.")]
     [SerializeField] private GameObject respawnFlashVfxPrefab;
@@ -23,22 +29,28 @@ public class PlayerRespawnHandler : MonoBehaviour
     [Header("Events")]
     public UnityEvent onEnterKillZone;
     public UnityEvent onRespawn;
+    public UnityEvent<CheckpointZone> onCheckpointActivated;
 
     private CharacterController _characterController;
     private ThirdPersonParkourController _parkourController;
     private PlayerRagdollController _ragdollController;
+    private HeightChunkStreamer _chunkStreamer;
 
     private Vector3 _initialSpawnPosition;
     private Quaternion _initialSpawnRotation;
     private Vector3 _currentRespawnPosition;
     private Quaternion _currentRespawnRotation;
-    private CheckpointZone _activeCheckpoint;
+    private CheckpointZone _currentCheckpoint;
     private int highestCheckpointOrder = int.MinValue;
     private bool waitingForRespawn = false;
 
+    public Vector3 InitialSpawnPosition => _initialSpawnPosition;
+    public Quaternion InitialSpawnRotation => _initialSpawnRotation;
     public Vector3 CurrentRespawnPosition => _currentRespawnPosition;
     public Quaternion CurrentRespawnRotation => _currentRespawnRotation;
-    public CheckpointZone ActiveCheckpoint => _activeCheckpoint;
+    public CheckpointZone ActiveCheckpoint => _currentCheckpoint;
+    public CheckpointZone CurrentCheckpoint => _currentCheckpoint;
+    public bool HasActivatedCheckpoint => _currentCheckpoint != null;
     public int HighestCheckpointOrder => highestCheckpointOrder;
     public bool IsWaitingForRespawn => waitingForRespawn;
 
@@ -47,6 +59,7 @@ public class PlayerRespawnHandler : MonoBehaviour
         _characterController = GetComponent<CharacterController>();
         _parkourController = GetComponent<ThirdPersonParkourController>();
         _ragdollController = GetComponent<PlayerRagdollController>();
+        _chunkStreamer = FindFirstObjectByType<HeightChunkStreamer>();
 
         RecordInitialSpawnPose();
         _currentRespawnPosition = _initialSpawnPosition;
@@ -55,13 +68,18 @@ public class PlayerRespawnHandler : MonoBehaviour
 
     private void Update()
     {
-        if (waitingForRespawn && IsKillZoneRespawnKeyPressed())
+        if (!GameFlowManager.AllowGameplayHotkeys)
+        {
+            return;
+        }
+
+        if ((waitingForRespawn || allowManualRespawnHotkey) && IsRespawnKeyPressed())
         {
             Respawn();
         }
     }
 
-    private static bool IsKillZoneRespawnKeyPressed()
+    private static bool IsRespawnKeyPressed()
     {
 #if ENABLE_INPUT_SYSTEM
         return UnityEngine.InputSystem.Keyboard.current?.rKey.wasPressedThisFrame == true;
@@ -99,18 +117,68 @@ public class PlayerRespawnHandler : MonoBehaviour
             return false;
         }
 
-        if (_activeCheckpoint != null && _activeCheckpoint != zone)
+        if (_currentCheckpoint != null && _currentCheckpoint != zone)
         {
-            _activeCheckpoint.SetActiveVisual(false);
+            _currentCheckpoint.SetActiveVisual(false);
         }
 
         highestCheckpointOrder = zone.CheckpointOrder;
-        _activeCheckpoint = zone;
+        _currentCheckpoint = zone;
         _currentRespawnPosition = spawnPos;
         _currentRespawnRotation = spawnRot;
 
         zone.SetActiveVisual(true);
+        Debug.Log($"[PlayerRespawnHandler] 已更新 currentCheckpoint -> '{zone.name}' (Order={zone.CheckpointOrder})，重生座標：{_currentRespawnPosition}", this);
+        onCheckpointActivated?.Invoke(zone);
         return true;
+    }
+
+    /// <summary>
+    /// Force-sets the active checkpoint regardless of progression order (used by debug teleporters for forward/backward testing).
+    /// </summary>
+    public void ForceSetCheckpoint(CheckpointZone zone, Vector3 spawnPos, Quaternion spawnRot)
+    {
+        if (zone == null)
+        {
+            return;
+        }
+
+        if (_currentCheckpoint != null && _currentCheckpoint != zone)
+        {
+            _currentCheckpoint.SetActiveVisual(false);
+        }
+
+        waitingForRespawn = false;
+        highestCheckpointOrder = zone.CheckpointOrder;
+        _currentCheckpoint = zone;
+        _currentRespawnPosition = spawnPos;
+        _currentRespawnRotation = spawnRot;
+
+        zone.SetActiveVisual(true);
+        onCheckpointActivated?.Invoke(zone);
+    }
+
+    /// <summary>
+    /// Clears checkpoint progress back to the initial spawn point without triggering an extra Respawn() call.
+    /// </summary>
+    public void ResetCheckpointProgressOnly()
+    {
+        if (initialSpawnPoint != null)
+        {
+            _initialSpawnPosition = initialSpawnPoint.position;
+            _initialSpawnRotation = initialSpawnPoint.rotation;
+        }
+
+        if (_currentCheckpoint != null)
+        {
+            _currentCheckpoint.SetActiveVisual(false);
+            _currentCheckpoint = null;
+        }
+
+        waitingForRespawn = false;
+        highestCheckpointOrder = int.MinValue;
+        _currentRespawnPosition = _initialSpawnPosition;
+        _currentRespawnRotation = _initialSpawnRotation;
     }
 
     /// <summary>
@@ -123,9 +191,10 @@ public class PlayerRespawnHandler : MonoBehaviour
             return false;
         }
 
-        _activeCheckpoint = null;
+        _currentCheckpoint = null;
         _currentRespawnPosition = checkpointSpawn.position;
         _currentRespawnRotation = checkpointSpawn.rotation;
+        Debug.Log($"[PlayerRespawnHandler] 已更新重生點 Transform -> '{checkpointSpawn.name}'，重生座標：{_currentRespawnPosition}", this);
         return true;
     }
 
@@ -137,11 +206,27 @@ public class PlayerRespawnHandler : MonoBehaviour
     {
         waitingForRespawn = false;
 
+        string targetLabel = _currentCheckpoint != null
+            ? $"{_currentCheckpoint.name} (Order={_currentCheckpoint.CheckpointOrder})"
+            : "起點 (尚未觸發中間存檔點)";
+        Debug.Log($"[PlayerRespawnHandler] 按 R 重生 -> 目標存檔點：[{targetLabel}]，重生座標：{_currentRespawnPosition}", this);
+
+        // 若目標存檔點位在高處 Chunk，先強制喚醒該高度區間的平台，避免傳送後踩空穿透
+        if (_chunkStreamer == null)
+        {
+            _chunkStreamer = FindFirstObjectByType<HeightChunkStreamer>();
+        }
+        if (_chunkStreamer != null)
+        {
+            _chunkStreamer.RefreshChunksForAltitude(_currentRespawnPosition.y);
+            Physics.SyncTransforms();
+        }
+
         if (_ragdollController != null)
         {
             if (_ragdollController.IsRagdollActive)
             {
-                _ragdollController.TeleportToSpawn();
+                _ragdollController.ExitRagdollForRespawn();
             }
             else
             {
@@ -149,8 +234,8 @@ public class PlayerRespawnHandler : MonoBehaviour
             }
         }
 
-        bool wasCcEnabled = _characterController != null && _characterController.enabled;
-        if (wasCcEnabled)
+        bool shouldEnableCc = _characterController != null;
+        if (_characterController != null && _characterController.enabled)
         {
             _characterController.enabled = false;
         }
@@ -167,7 +252,7 @@ public class PlayerRespawnHandler : MonoBehaviour
             Physics.SyncTransforms();
         }
 
-        if (wasCcEnabled)
+        if (shouldEnableCc && !_characterController.enabled)
         {
             _characterController.enabled = true;
         }
@@ -196,10 +281,10 @@ public class PlayerRespawnHandler : MonoBehaviour
             _initialSpawnRotation = initialSpawnPoint.rotation;
         }
 
-        if (_activeCheckpoint != null)
+        if (_currentCheckpoint != null)
         {
-            _activeCheckpoint.SetActiveVisual(false);
-            _activeCheckpoint = null;
+            _currentCheckpoint.SetActiveVisual(false);
+            _currentCheckpoint = null;
         }
 
         highestCheckpointOrder = int.MinValue;

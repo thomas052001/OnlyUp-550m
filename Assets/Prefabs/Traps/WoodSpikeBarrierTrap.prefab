@@ -282,12 +282,12 @@ MonoBehaviour:
   m_Name: 
   m_EditorClassIdentifier: Assembly-CSharp::ParkourTraps.Traps.SpikeTrap
   hitMode: 0
-  horizontalKnockbackForce: 10.5
-  upwardKnockbackForce: 5.5
+  horizontalKnockbackForce: 15.8
+  upwardKnockbackForce: 8.3
   triggerCooldown: 0.6
   enableRagdollAfterKnockback: 1
-  ragdollDelayAfterKnockback: 0.2
-  ragdollInheritVelocityScale: 0.65
+  ragdollDelayAfterKnockback: 0.16
+  ragdollInheritVelocityScale: 0.8
   enableDebugLog: 1
   onPlayerTriggered:
     m_PersistentCalls:

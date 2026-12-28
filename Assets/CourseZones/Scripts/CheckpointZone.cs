@@ -90,17 +90,29 @@ public class CheckpointZone : MonoBehaviour
     private void OnTriggerEnter(Collider other)
     {
         PlayerRespawnHandler respawnHandler = other.GetComponentInParent<PlayerRespawnHandler>();
+        if (respawnHandler == null && other.CompareTag("Player"))
+        {
+            respawnHandler = other.transform.root.GetComponentInChildren<PlayerRespawnHandler>();
+        }
+
         if (respawnHandler == null)
         {
-            Debug.LogWarning($"[CheckpointZone] '{name}' ignored '{other.name}': no PlayerRespawnHandler found in parent.", this);
             return;
+        }
+
+        if (!respawnHandler.CompareTag("Player") && !other.CompareTag("Player"))
+        {
+            Debug.LogWarning($"[CheckpointZone] '{name}' 偵測到 '{respawnHandler.name}' 但其 Tag 為 '{respawnHandler.tag}'（建議設為 'Player'）。", this);
         }
 
         GetSpawnPose(out Vector3 targetPos, out Quaternion targetRot);
         if (!respawnHandler.TryActivateCheckpoint(this, targetPos, targetRot))
         {
+            Debug.Log($"[CheckpointZone] 經過存檔點 '{name}' (Order={checkpointOrder})，維持現有較高進度 (HighestOrder={respawnHandler.HighestCheckpointOrder})。", this);
             return;
         }
+
+        Debug.Log($"[CheckpointZone] 觸發存檔點 '{name}' (Order={checkpointOrder})！玩家='{respawnHandler.name}' (Tag='{respawnHandler.tag}')，重生座標={targetPos}", this);
 
         if (activateBurstVfx != null)
         {

@@ -96,12 +96,12 @@ MonoBehaviour:
   m_Name: 
   m_EditorClassIdentifier: Assembly-CSharp::ParkourTraps.Traps.LandmineTrap
   hitMode: 0
-  horizontalKnockbackForce: 13.5
-  upwardKnockbackForce: 6.8
+  horizontalKnockbackForce: 23
+  upwardKnockbackForce: 11.5
   triggerCooldown: 0.6
   enableRagdollAfterKnockback: 1
-  ragdollDelayAfterKnockback: 0.2
-  ragdollInheritVelocityScale: 0.65
+  ragdollDelayAfterKnockback: 0.14
+  ragdollInheritVelocityScale: 0.85
   enableDebugLog: 1
   onPlayerTriggered:
     m_PersistentCalls:

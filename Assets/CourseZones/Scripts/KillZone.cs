@@ -48,6 +48,20 @@ public class KillZone : MonoBehaviour
 
         _lastTriggerTime = Time.time;
 
+        // 無敵模式（God Mode）：免疫 World_KillZone 掉落死亡，直接安全傳回最後踩過的平台或當前存檔點
+        if (ParkourTraps.Player.PlayerRagdollController.IsGlobalGodModeActive)
+        {
+            OnlyUp.CheckpointDebugTeleporter debugTp = FindAnyObjectByType<OnlyUp.CheckpointDebugTeleporter>();
+            if (debugTp != null && debugTp.TryGodModeRecoverFromKillZone())
+            {
+                return;
+            }
+
+            respawnHandler.Respawn();
+            Debug.Log("[GodMode] 已免疫 KillZone 掉落死亡，直接傳回當前存檔點。", this);
+            return;
+        }
+
         respawnHandler.NotifyEnteredKillZone();
         onPlayerKilled?.Invoke();
     }

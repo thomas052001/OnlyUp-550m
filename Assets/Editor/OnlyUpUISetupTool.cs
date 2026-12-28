@@ -30,18 +30,46 @@ namespace OnlyUp.EditorTools
             Undo.SetCurrentGroupName("Setup Or Fix Game UI");
             int undoGroup = Undo.GetCurrentGroup();
 
-            // 1. 尋找 Player_RagdollTest 與其 PlayerRespawnHandler
+            // 1. 尋找 Player_RagdollTest 與其 PlayerRespawnHandler，並確認 Tag 與 R 鍵重生熱鍵
             GameObject playerObj = FindActivePlayer(activeScene);
             PlayerRespawnHandler respawnHandler = playerObj != null ? playerObj.GetComponent<PlayerRespawnHandler>() : null;
+            if (playerObj != null && !playerObj.CompareTag("Player"))
+            {
+                Undo.RecordObject(playerObj, "Fix Player Tag");
+                playerObj.tag = "Player";
+                EditorUtility.SetDirty(playerObj);
+            }
+            if (respawnHandler != null)
+            {
+                SerializedObject respawnSo = new SerializedObject(respawnHandler);
+                SerializedProperty hotkeyProp = respawnSo.FindProperty("allowManualRespawnHotkey");
+                if (hotkeyProp != null && !hotkeyProp.boolValue)
+                {
+                    hotkeyProp.boolValue = true;
+                    respawnSo.ApplyModifiedProperties();
+                    EditorUtility.SetDirty(respawnHandler);
+                }
+            }
 
-            // 2. 統計場景內所有 CheckpointZone（含目前被 Chunk 串流停用的區塊）與 FinishZone 高度
+            // 2. 統計場景內所有 CheckpointZone（含目前被 Chunk 串流停用的區塊），確認 Is Trigger 與 FinishZone 高度
             List<CheckpointZone> checkpoints = CollectComponentsInScene<CheckpointZone>(activeScene);
             int maxCheckpointOrder = 0;
+            int fixedCheckpointTriggers = 0;
             for (int i = 0; i < checkpoints.Count; i++)
             {
-                if (checkpoints[i] != null && checkpoints[i].CheckpointOrder > maxCheckpointOrder)
+                CheckpointZone cp = checkpoints[i];
+                if (cp == null) continue;
+                if (cp.CheckpointOrder > maxCheckpointOrder)
                 {
-                    maxCheckpointOrder = checkpoints[i].CheckpointOrder;
+                    maxCheckpointOrder = cp.CheckpointOrder;
+                }
+                Collider cpCol = cp.GetComponent<Collider>();
+                if (cpCol != null && !cpCol.isTrigger)
+                {
+                    Undo.RecordObject(cpCol, "Set Checkpoint Collider IsTrigger");
+                    cpCol.isTrigger = true;
+                    EditorUtility.SetDirty(cpCol);
+                    fixedCheckpointTriggers++;
                 }
             }
             int totalCheckpoints = Mathf.Max(maxCheckpointOrder, checkpoints.Count);
@@ -80,7 +108,8 @@ namespace OnlyUp.EditorTools
             hud.totalCheckpoints = totalCheckpoints;
 
             int removedOldCanvases = RemoveExistingHudCanvases(activeScene);
-            Canvas newCanvas = OnlyUpHUD.BuildOrReuseHudCanvas(hud, hud.transform);
+            // 建立於場景根階層（ScreenSpaceOverlay 標準配置，並自動套用 UI Layer）
+            Canvas newCanvas = OnlyUpHUD.BuildOrReuseHudCanvas(hud, null);
             Undo.RegisterCreatedObjectUndo(newCanvas.gameObject, "Create OnlyUp_HUD_Canvas");
 
             // 5. 檢查場景內其他既有的 ScreenSpaceOverlay Canvas，統一修正 CanvasScaler 為 1920x1080 (Match=0.5)
@@ -93,6 +122,10 @@ namespace OnlyUp.EditorTools
             SerializedObject hudSo = new SerializedObject(hud);
             SetObjProp(hudSo, "playerTarget", playerObj != null ? playerObj.transform : null);
             SetObjProp(hudSo, "respawnHandler", respawnHandler);
+            if (respawnHandler != null)
+            {
+                SetObjProp(hudSo, "checkpointSystem", null);
+            }
             SetFloatProp(hudSo, "summitHeight", targetHeight);
             SetIntProp(hudSo, "totalCheckpoints", totalCheckpoints);
             SetObjProp(hudSo, "hudCanvas", hud.hudCanvas);
@@ -125,8 +158,8 @@ namespace OnlyUp.EditorTools
             report.AppendLine($"[OnlyUpUISetupTool] 遊戲內 UI 檢查與修復完成（場景：{activeScene.name}）！");
             report.AppendLine($"  • 追蹤目標綁定：{(playerObj != null ? playerObj.name : "找不到玩家（執行時將自動搜尋）")}（PlayerRespawnHandler：{(respawnHandler != null ? "已綁定" : "未找到")}）");
             report.AppendLine($"  • 高度目標更新：已設為 {targetHeight:F0}m（取代舊版 2000m）");
-            report.AppendLine($"  • 存檔點統計：偵測到 {totalCheckpoints} 個存檔環（含未啟用 Chunk）與 {finishZones.Count} 個 FinishRing");
-            report.AppendLine($"  • HUD Canvas：已重建 {HudCanvasName}（Scale With Screen Size，1920x1080，Match = 0.5；清理舊 Canvas {removedOldCanvases} 個，修正其他 CanvasScaler {fixedOtherScalers} 個）");
+            report.AppendLine($"  • 存檔點統計：偵測到 {totalCheckpoints} 個存檔環（含未啟用 Chunk；修正 IsTrigger {fixedCheckpointTriggers} 個）與 {finishZones.Count} 個 FinishRing");
+            report.AppendLine($"  • HUD Canvas：已於場景根階層重建 {HudCanvasName}（UI Layer，Scale With Screen Size，1920x1080，Match = 0.5；清理舊 Canvas {removedOldCanvases} 個，修正其他 CanvasScaler {fixedOtherScalers} 個）");
             report.AppendLine("  • HUD 版面配置：左上（高度＋水平進度條）／右上（存檔點進度）／左下（常駐 R 鍵提示）／中上（存檔點＆通關彈出提示）");
             report.AppendLine($"  • EventSystem：{eventSystemStatus}");
             Debug.Log(report.ToString());

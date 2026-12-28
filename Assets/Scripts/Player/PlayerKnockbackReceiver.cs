@@ -28,10 +28,10 @@ namespace ParkourTraps.Player
         [SerializeField] private float stopThreshold = 0.15f;
 
         [Tooltip("Maximum allowed horizontal knockback speed to prevent tunneling.")]
-        [SerializeField] private float maxHorizontalSpeed = 24f;
+        [SerializeField] private float maxHorizontalSpeed = 32f;
 
         [Tooltip("Maximum allowed upward knockback speed.")]
-        [SerializeField] private float maxUpwardSpeed = 14f;
+        [SerializeField] private float maxUpwardSpeed = 18f;
 
         [Header("Debug & Events")]
         [SerializeField] private bool enableDebugLog = true;
@@ -69,6 +69,12 @@ namespace ParkourTraps.Player
         /// <param name="upwardForce">Upward launch speed / impulse magnitude.</param>
         public void ApplyKnockback(Vector3 direction, float horizontalForce, float upwardForce)
         {
+            // 無敵模式（God Mode）入口直接攔截：完全免疫所有陷阱擊飛
+            if (PlayerRagdollController.IsGlobalGodModeActive)
+            {
+                return;
+            }
+
             // Ragdoll immunity rule: never knock back or log-spam while ragdolled or in post-recovery protection
             if (_ragdollController == null)
             {

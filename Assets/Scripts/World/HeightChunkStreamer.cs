@@ -31,8 +31,16 @@ namespace OnlyUp
         {
             if (player == null)
             {
-                var pc = FindFirstObjectByType<OnlyUpPlayerController>();
-                if (pc != null) player = pc.transform;
+                var respawn = FindFirstObjectByType<PlayerRespawnHandler>();
+                if (respawn != null)
+                {
+                    player = respawn.transform;
+                }
+                else
+                {
+                    var pc = FindFirstObjectByType<OnlyUpPlayerController>();
+                    if (pc != null) player = pc.transform;
+                }
             }
             RefreshChunks();
         }
@@ -50,10 +58,15 @@ namespace OnlyUp
         public void RefreshChunks()
         {
             if (player == null || chunks == null || chunks.Count == 0) return;
+            RefreshChunksForAltitude(player.position.y);
+        }
 
-            float py = player.position.y;
-            float lowBound = py - keepActiveBelow;
-            float highBound = py + keepActiveAbove;
+        public void RefreshChunksForAltitude(float altitudeY)
+        {
+            if (chunks == null || chunks.Count == 0) return;
+
+            float lowBound = altitudeY - keepActiveBelow;
+            float highBound = altitudeY + keepActiveAbove;
 
             for (int i = 0; i < chunks.Count; i++)
             {

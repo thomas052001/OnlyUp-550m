@@ -23,8 +23,8 @@ namespace ParkourTraps.Traps
         [Tooltip("When true (default), touching the active laser enters Ragdoll mode instead of standard knockback.")]
         [SerializeField] private bool triggerRagdollOnHit = true;
 
-        [Tooltip("Push force passed to PlayerRagdollController.EnterRagdoll (gentle shove/collapse without large launch).")]
-        [SerializeField] private float ragdollPushForce = 4.5f;
+        [Tooltip("Push force passed to PlayerRagdollController.EnterRagdoll (strong sweep impulse).")]
+        [SerializeField] private float ragdollPushForce = 14.5f;
 
         [Header("Timed Cycle & Warning Blink")]
         [Tooltip("Toggle laser beams ON/OFF automatically on a timer.")]
@@ -205,11 +205,27 @@ namespace ParkourTraps.Traps
 
         protected override Vector3 ComputeKnockbackDirection(GameObject playerObj, Collider hitCollider)
         {
-            // Push perpendicular to the barrier plane away from the side the player approached from
+            // 沿雷射牆法線將玩家狠狠掃回原本那一側；若玩家剛好貼在光束中心面上則強制往玩家反方向掃退
             Vector3 localPlayer = transform.InverseTransformPoint(playerObj.transform.position);
-            float zSign = localPlayer.z >= 0f ? 1f : -1f;
-            Vector3 dir = transform.forward * zSign;
-            dir.y = 0f;
+            Vector3 playerBack = -playerObj.transform.forward;
+            playerBack.y = 0f;
+            if (playerBack.sqrMagnitude > 0.001f) playerBack.Normalize();
+
+            Vector3 dir;
+            if (Mathf.Abs(localPlayer.z) < 0.12f && playerBack.sqrMagnitude > 0.001f)
+            {
+                dir = playerBack;
+            }
+            else
+            {
+                float zSign = localPlayer.z >= 0f ? 1f : -1f;
+                dir = transform.forward * zSign;
+                dir.y = 0f;
+                if (playerBack.sqrMagnitude > 0.001f)
+                {
+                    dir = dir.normalized * 0.75f + playerBack * 0.25f;
+                }
+            }
             return dir.sqrMagnitude > 0.001f ? dir.normalized : Vector3.forward;
         }
     }

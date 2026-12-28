@@ -213,8 +213,16 @@ namespace ParkourTraps.Traps
                 Vector3 away = playerObj.transform.position - blastCenter;
                 away.y = 0f;
                 float dist = away.magnitude;
-                float falloff = Mathf.Lerp(1f, 0.55f, Mathf.Clamp01(dist / Mathf.Max(0.1f, explosionRadius)));
-                Vector3 dir = away.sqrMagnitude > 0.001f ? away.normalized : -playerObj.transform.forward;
+                // 提高遠端衰減下限（0.70）並混合「往後退方向」，確保踩到地雷總是往斜上方＋後方狠狠炸飛，不會誤把玩家往前炸過關
+                float falloff = Mathf.Lerp(1f, 0.70f, Mathf.Clamp01(dist / Mathf.Max(0.1f, explosionRadius)));
+                Vector3 playerBack = -playerObj.transform.forward;
+                playerBack.y = 0f;
+                if (playerBack.sqrMagnitude > 0.001f) playerBack.Normalize();
+
+                Vector3 awayNorm = away.sqrMagnitude > 0.001f ? away.normalized : playerBack;
+                Vector3 dir = (awayNorm * 0.55f + playerBack * 0.45f);
+                if (dir.sqrMagnitude < 0.001f) dir = playerBack.sqrMagnitude > 0.001f ? playerBack : -transform.forward;
+                dir.Normalize();
 
                 ApplyStandardHitResponse(
                     playerObj,

@@ -60,6 +60,8 @@ namespace OnlyUp.EditorTools
         private const float SubwayTargetLength  = 15.0f;
         private const float SubwayTiltAngleX    = -11.0f; // 地鐵車廂微傾上坡角度
         private const float ContainerTiltAngleX = -10.0f; // 貨櫃微傾上坡角度
+        private const float TallBuildingToppleHeightThreshold = 8.0f; // 高度 > 8m 的高樓改為放倒 72.5°（形成 17.5° 上坡側面跑道）
+        private const float TallBuildingToppleAngleDeg = 72.5f;
         private const int   MaxSafetyIterations = 1200;
 
         // 過濾非實體裝飾物件（特別排除 Cartoon_City_Free 與 NYC Set 的非實體裝飾）
@@ -193,8 +195,10 @@ namespace OnlyUp.EditorTools
 
         private const float MinTrapSpacing = 1.55f;
         private const float AntiJumpWallHeight = 7.0f;           // 拉高至 7.0m 並從護欄底座向上延伸（含零摩擦 PhysicsMaterial），徹底杜絕高處起跳翻越與貼牆攀爬
-        private const float ChokeEdgeOverhang = 0.20f;           // 兩側封鎖護欄從平台外緣微凸出 0.2m 一路貼緊至雷射柱（杜絕任何 > 0.3m 側邊縫隙）
-        private const float TakeoffLandingNoWallRadius = 2.5f;   // 起跳點／落點半徑 2.5m 內嚴格不生成隱形牆
+        private const float ChokeEdgeOverhang = 0.25f;           // 兩側封鎖護欄從平台外緣微凸出 0.25m 一路貼緊至雷射柱／陷阱邊緣（杜絕任何 > 0.2m 側邊縫隙）
+        private const float MaxAllowedBarrierGap = 0.20f;        // 護欄與平台邊緣／機關之間最大允許縫隙（超過即補齊）
+        private const float FullWidthSpikeCoverageRatio = 0.96f; // 窄／中寬度平台尖刺橫向覆蓋率（90%~100%，只拉寬 X 軸不增加縱深與高度）
+        private const float TakeoffLandingNoWallRadius = 2.5f;   // 僅供非封路參考（封路與導引水泥護欄皆強制掛載 AntiJumpWall）
         private static readonly Vector3 TargetLandmineBoxSize   = new Vector3(2.10f, 0.38f, 2.10f); // 寬扁型 BoxCollider（水平 2.1x2.1m、垂直 0.38m）
         private static readonly Vector3 TargetLandmineBoxCenter = new Vector3(0f, 0.19f, 0f);       // 貼齊地面（0 ~ 0.38m），正常跳躍即可安全跨過
         private const float TargetLandmineBlastRadius = 3.5f;    // 地雷爆炸擊飛半徑
@@ -235,7 +239,10 @@ namespace OnlyUp.EditorTools
             public int ChokeLineCount;
             public int ChokeBarricadeCount;
             public int AntiJumpWallCount;
+            public int BackfilledAntiJumpWallCount;
             public int EdgeAntiSneakTrapCount;
+            public int FullWidthSpikeRowCount;
+            public int ZigZagAntiBypassRowCount;
 
             // 浮空建築補底板統計
             public int BottomCapCount;
@@ -732,6 +739,9 @@ namespace OnlyUp.EditorTools
             // 6.5 在主路線兩側與下方間隙穿插「大幅度傾斜（±15°~35°）雜亂懸空建築／貨櫃」，並嚴格通過防卡死檢查
             PopulateSideChaoticDecorClusters(assets, sideAnchors, buildingDeck, rng, stats);
 
+            // 6.8 全面巡檢並補齊所有水泥護欄／封鎖路障的 7.0m 零摩擦 AntiJumpWall（確保零漏掛）
+            EnsureAllBarriersHaveAntiJumpWalls(remodelRoot, stats);
+
             // 7. 底部生成超大範圍 KillZone.prefab（放在 World_ChainedRemodel 根目錄常駐啟用）
             Bounds fullCourseBounds = ComputeWorldBounds(remodelRoot);
             if (startingPlaza != null)
@@ -770,7 +780,10 @@ namespace OnlyUp.EditorTools
             report.AppendLine($"  • 存檔環數量：{stats.CheckpointCount} 個（CheckpointOrder 1 ~ {stats.CheckpointCount}，每約 {CheckpointIntervalY:F0}m 一座）");
             report.AppendLine($"  • 引導與障礙物總數：{totalGuidanceAndBarriers} 個（路標／警示牌 {stats.SignCount}、三角錐／交通桶 {stats.ConeBarrelCount}、水泥護欄／路障 {stats.ConcreteBarrierCount}）");
             report.AppendLine($"  • 浮空建築補底板（BottomCap）：共補齊 {stats.BottomCapCount} 座（防下方仰視鏤空穿透，無 Collider 不干擾跳躍）");
-            report.AppendLine($"  • 防繞路封鎖線（寬度 > 5m 平台）：共 {stats.ChokeLineCount} 道封鎖線（兩側貼齊雷射柱與邊緣 +{ChokeEdgeOverhang:F1}m 的水泥護欄 {stats.ChokeBarricadeCount} 座、AntiJumpWall {stats.AntiJumpWallCount} 面 [高度 {AntiJumpWallHeight:F1}m、自底座向上＋零摩擦 PhysicsMaterial]、邊緣防偷渡陷阱 {stats.EdgeAntiSneakTrapCount} 個）");
+            int totalBlockadePoints = stats.ChokeLineCount + stats.FullWidthSpikeRowCount + stats.ZigZagAntiBypassRowCount;
+            report.AppendLine($"  • 防繞路封鎖強化總覽：共更新 {totalBlockadePoints} 處封鎖點（貼邊封鎖線 {stats.ChokeLineCount} 道、全寬尖刺封路 {stats.FullWidthSpikeRowCount} 排、寬平台 Zig-Zag 交錯封路 {stats.ZigZagAntiBypassRowCount} 組）");
+            report.AppendLine($"      - 邊緣無縫護欄（外凸 +{ChokeEdgeOverhang:F2}m、縫隙 <= {MaxAllowedBarrierGap:F2}m）：封鎖線水泥護欄 {stats.ChokeBarricadeCount} 座（全場景水泥護欄共 {stats.ConcreteBarrierCount} 座）、邊緣防偷渡補位 {stats.EdgeAntiSneakTrapCount} 個");
+            report.AppendLine($"      - AntiJumpWall（高度 {AntiJumpWallHeight:F1}m、自底座向上＋零摩擦 PhysicsMaterial）：共 {stats.AntiJumpWallCount} 面（含巡檢補齊 {stats.BackfilledAntiJumpWallCount} 面，覆蓋全部水泥護欄）");
             report.AppendLine($"  • 陷阱判定手感微調（已存檔 Prefab）：");
             report.AppendLine($"      - 地雷（{upgradedMinePrefabs} 個 Prefab，寬扁型 BoxCollider）：觸發盒尺寸 ({actualMineBoxSize.x:F2} x {actualMineBoxSize.y:F2} x {actualMineBoxSize.z:F2})m（貼地高度 0~{actualMineBoxSize.y:F2}m，可輕鬆跳過）、爆炸半徑 {actualMineBlastRadius:F2}m");
             report.AppendLine($"      - 雷射牆（LaserBarrier）：光束柱寬 {TargetLaserPillarHalfX * 2f:F2}m、Trigger 尺寸 ({actualLaserSize.x:F2} x {actualLaserSize.y:F2} x {actualLaserSize.z:F2})m");
@@ -843,7 +856,7 @@ namespace OnlyUp.EditorTools
             ScanFolderIntoBuildingPool(CartoonCityBuildings, "CartoonCity", 10.5f, false, true, assets.BuildingPool, assets.CartoonCityBuildingPaths, seenBuildingPaths, duplicateWeight: 2);
             ScanCartoonCityWholeVehicles(assets, seenBuildingPaths);
 
-            // 2.5 (HDRP) NYC-Like City Buildings Set：專供斜放大樓平台使用，同時也加入一般建築池增加視覺多樣性
+            // 2.5 (HDRP) NYC-Like City Buildings Set：保留完整高樓並改採「放倒成 15°~20° 側面斜坡」策略
             ScanNycBuildings(assets, seenNycPaths, seenBuildingPaths);
 
             // 3. Shipping Container PBR 貨櫃 Prefab
@@ -880,13 +893,12 @@ namespace OnlyUp.EditorTools
             HashSet<string> seenNycPaths,
             HashSet<string> seenBuildingPaths)
         {
-            // 優先掃描 Prefabs/Buildings（完整實體大樓，避開 Parts 碎片與根目錄 Tree/Decal/rope）
+            // 保留 NYC 紐約高樓（改採「放倒 70°~75° 成 15°~20° 側面可走斜坡」策略，兼具視覺特色與爬升效率）
             ScanFolderIntoBuildingPool(
                 NycBuildingsDir, "NYCBuilding", 12.0f,
                 alignLongAxis: false, useFittedBox: true,
                 assets.NycBuildings, assets.NycBuildingPaths, seenNycPaths);
 
-            // Fallback：若使用者更改過套件資料夾名稱，自動搜尋名稱含 NYC 且位於 Buildings 底下的 Prefab
             if (assets.NycBuildings.Count == 0)
             {
                 string[] guids = AssetDatabase.FindAssets("t:Prefab", new[] { "Assets" });
@@ -918,7 +930,6 @@ namespace OnlyUp.EditorTools
                 }
             }
 
-            // 同時將掃到的 NYC 大樓加入一般建築池（權重 1），讓一般攀爬段也能看到紐約大樓
             for (int i = 0; i < assets.NycBuildings.Count; i++)
             {
                 BuildingEntry entry = assets.NycBuildings[i];
@@ -1305,6 +1316,54 @@ namespace OnlyUp.EditorTools
             }
 
             go.transform.localScale = go.transform.localScale * baseScale;
+            Physics.SyncTransforms();
+            Bounds uprightScaledBounds = ComputeWorldBounds(go);
+
+            // 若建築直立高度 > 8m（排除車輛），將大樓放倒 72.5° 讓側面外牆朝上形成 17.5° 上坡大斜面，並貼合透明平滑 BoxCollider
+            if (entry.Category != "CartoonCar" && uprightScaledBounds.size.y > TallBuildingToppleHeightThreshold)
+            {
+                if (AddBottomCap(go)) stats.BottomCapCount++;
+
+                float preYaw = uprightScaledBounds.size.z > uprightScaledBounds.size.x * 1.15f ? 90f : 0f;
+                go.transform.rotation = Quaternion.LookRotation(nextDir, Vector3.up) *
+                                        Quaternion.Euler(TallBuildingToppleAngleDeg, 0f, 0f) *
+                                        Quaternion.Euler(0f, preYaw, 0f);
+                Physics.SyncTransforms();
+
+                Bounds toppledBounds = ComputeWorldBounds(go);
+                float alongExt = Mathf.Abs(nextDir.x) * toppledBounds.extents.x + Mathf.Abs(nextDir.z) * toppledBounds.extents.z;
+                float sideExt = Mathf.Abs(rightDir.x) * toppledBounds.extents.x + Mathf.Abs(rightDir.z) * toppledBounds.extents.z;
+
+                float slopeRad = (90f - TallBuildingToppleAngleDeg) * Mathf.Deg2Rad;
+                float rampRise = uprightScaledBounds.size.y * Mathf.Sin(slopeRad);
+                float rampHoriz = uprightScaledBounds.size.y * Mathf.Cos(slopeRad);
+                float halfDepth = (preYaw > 45f ? uprightScaledBounds.size.x : uprightScaledBounds.size.z) * 0.5f;
+
+                Vector3 entryCenterOffset = nextDir * (rampHoriz * 0.5f) + Vector3.up * (rampRise * 0.5f - halfDepth * Mathf.Cos(slopeRad));
+                Vector3 desiredCenter = targetEntryTop + entryCenterOffset;
+                go.transform.position += (desiredCenter - toppledBounds.center);
+                Physics.SyncTransforms();
+
+                AttachSmoothToppledFacadeBoxCollider(go, nextDir, 90f - TallBuildingToppleAngleDeg);
+                Physics.SyncTransforms();
+
+                Vector3 toppledExitTop = targetEntryTop + nextDir * rampHoriz + Vector3.up * rampRise;
+                RegisterProtectedCorridor(takeoffEdge, targetEntryTop, 4.5f, 4.5f);
+                RegisterProtectedCorridor(targetEntryTop, toppledExitTop, sideExt * 2f + 2f, 5.5f);
+                RegisterTrapAllowedSurface(go);
+
+                stats.BuildingCount++;
+                bucket.PlatformCount++;
+                return new RouteCursor
+                {
+                    ExitTopCenter = toppledExitTop,
+                    Forward = nextDir,
+                    HalfWidth = Mathf.Max(2.4f, sideExt),
+                    Length = Mathf.Max(4.0f, alongExt * 2f),
+                    SideIndex = nextSide
+                };
+            }
+
             // 打破工整對齊：自由 Y 軸旋轉 + 輕微 X/Z 軸 ±3°~6° 傾斜（安全不滑落）
             Quaternion baseRot = Quaternion.LookRotation(nextDir, Vector3.up) * Quaternion.Euler(0f, extraYaw, 0f);
             go.transform.rotation = baseRot * Quaternion.Euler(tiltX, 0f, tiltZ);
@@ -1457,63 +1516,51 @@ namespace OnlyUp.EditorTools
             float usableSide  = Mathf.Max(0.5f, sideExtent - 1.1f);
             float sideSign = (rng.Next(2) == 0) ? 1f : -1f;
 
-            // 若紐約大樓平頂寬度 > 5m，優先建立橫跨寬度的防繞路封鎖線（1~2 道，長屋頂採 S 型交錯）
+            // 若紐約大樓平頂寬度 > 3.8m，優先建立橫跨全寬的防繞路封鎖線（1~2 道，長屋頂採 S 型交錯）
             float fullWidth = sideExtent * 2.0f;
             float fullLength = alongExtent * 2.0f;
-            if (fullWidth > 5.0f)
+            Func<float, float, Vector3> roofSurfPt = (lx, lz) => roofCenter + rightDir * lx + forward * lz;
+            if (fullWidth > 3.8f)
             {
                 BuildWidePlatformChokeLines(
-                    assets, bucket, nycSurfaceRoot,
-                    (lx, lz) => roofCenter + rightDir * lx + forward * lz,
+                    assets, bucket, nycSurfaceRoot, roofSurfPt,
                     travelForward: forward, slopeForward: forward, rightDir: rightDir,
                     platformWidth: fullWidth, platformLength: fullLength,
                     difficulty: difficulty, isRollingLogSlope: false, rng: rng, stats: stats);
             }
 
-            if (difficulty == 0)
+            if (fullWidth <= 5.2f)
             {
-                if (rng.Next(100) < 65)
+                // 窄／中寬度平頂屋頂：尖刺直接橫向覆蓋 95%~100% 平台寬度，強制正面起跳跨越
+                SpawnFullWidthSpikeRow(assets, bucket, roofCenter, forward, rightDir, fullWidth, useAltVariant: false, rng, stats, nycSurfaceRoot);
+                if (difficulty >= 1 && alongExtent >= 3.2f)
                 {
-                    SpawnSpikeArray(assets, bucket, roofCenter, forward, rightDir, count: 2, alongStep: Mathf.Min(2.0f, usableAlong), lateralStagger: Mathf.Min(1.0f, usableSide * 0.7f), rng, stats, nycSurfaceRoot);
+                    SpawnFullWidthSpikeRow(assets, bucket, roofCenter + forward * Mathf.Min(2.8f, usableAlong * 0.7f), forward, rightDir, fullWidth, useAltVariant: true, rng, stats, nycSurfaceRoot);
                 }
-                else
+                if (alongExtent >= 3.0f)
                 {
-                    SpawnRealTrap(PickMinePrefab(assets, difficulty, rng), "Landmine", bucket, roofCenter + rightDir * (sideSign * Mathf.Min(0.8f, usableSide * 0.5f)), rot, stats, expectedSurfaceRoot: nycSurfaceRoot);
-                }
-
-                if (alongExtent >= 3.2f && rng.Next(100) < 55)
-                {
-                    Vector3 landingSidePos = roofCenter - forward * (alongExtent * 0.55f) + rightDir * (-sideSign * Mathf.Min(1.4f, usableSide * 0.75f));
-                    TrySpawnSneakyMine(assets, bucket, landingSidePos, forward, SneakySpotKind.LandingSide, difficulty, rng, stats, nycSurfaceRoot);
-                }
-            }
-            else if (difficulty == 1)
-            {
-                SpawnSpikeArray(assets, bucket, roofCenter + forward * (usableAlong * 0.15f), forward, rightDir, count: 2, alongStep: Mathf.Min(2.2f, usableAlong), lateralStagger: Mathf.Min(1.2f, usableSide * 0.75f), rng, stats, nycSurfaceRoot);
-                SpawnRealTrap(PickMinePrefab(assets, difficulty, rng), "Landmine", bucket, roofCenter - forward * (usableAlong * 0.25f) + rightDir * (sideSign * Mathf.Min(1.2f, usableSide * 0.65f)), rot, stats, expectedSurfaceRoot: nycSurfaceRoot);
-
-                if (sideExtent >= 2.8f && alongExtent >= 3.5f && rng.Next(100) < 50)
-                {
-                    Vector3 barrierPos = roofCenter - forward * (usableAlong * 0.1f) - rightDir * (sideSign * Mathf.Min(1.3f, usableSide * 0.55f));
-                    PlaceConcreteBarrier(assets, bucket, barrierPos, forward, Mathf.Min(2.1f, sideExtent * 0.65f), difficulty, rng, stats, nycSurfaceRoot);
-                }
-                else
-                {
-                    Vector3 cornerPos = roofCenter + forward * (usableAlong * 0.65f) + rightDir * (sideSign * Mathf.Min(1.5f, usableSide * 0.8f));
-                    TrySpawnSneakyMine(assets, bucket, cornerPos, forward, SneakySpotKind.CornerEdge, difficulty, rng, stats, nycSurfaceRoot);
+                    Vector3 minePos = roofCenter - forward * Mathf.Min(2.4f, alongExtent * 0.50f) + rightDir * (sideSign * Mathf.Min(0.9f, usableSide * 0.6f));
+                    SpawnRealTrap(PickMinePrefab(assets, difficulty, rng), "Landmine", bucket, minePos, rot, stats, expectedSurfaceRoot: nycSurfaceRoot);
                 }
             }
             else
             {
-                int spikeCnt = alongExtent >= 4.0f ? 3 : 2;
-                SpawnSpikeArray(assets, bucket, roofCenter, forward, rightDir, count: spikeCnt, alongStep: Mathf.Min(2.1f, usableAlong * 0.85f), lateralStagger: Mathf.Min(1.3f, usableSide * 0.75f), rng, stats, nycSurfaceRoot);
-                SpawnRealTrap(PickMinePrefab(assets, difficulty, rng), "Landmine", bucket, roofCenter + rightDir * (sideSign * Mathf.Min(1.5f, usableSide * 0.8f)), rot, stats, expectedSurfaceRoot: nycSurfaceRoot);
+                // 寬大屋頂：兩道封鎖線外再補「前左、後右」Zig-Zag 交錯封路，杜絕直線繞過
+                SpawnZigZagAntiBypassRow(
+                    assets, bucket, nycSurfaceRoot, roofSurfPt,
+                    travelForward: forward, platformWidth: fullWidth, centerAlongZ: 0f,
+                    difficulty: difficulty, rng: rng, stats: stats);
 
-                Vector3 landingSidePos = roofCenter - forward * (alongExtent * 0.55f) - rightDir * (sideSign * Mathf.Min(1.5f, usableSide * 0.8f));
-                TrySpawnSneakyMine(assets, bucket, landingSidePos, forward, SneakySpotKind.LandingSide, difficulty, rng, stats, nycSurfaceRoot);
-
-                Vector3 exitCornerPos = roofCenter + forward * (alongExtent * 0.62f) + rightDir * (sideSign * Mathf.Min(1.5f, usableSide * 0.8f));
-                TrySpawnSneakyMine(assets, bucket, exitCornerPos, forward, SneakySpotKind.CornerEdge, difficulty, rng, stats, nycSurfaceRoot);
+                if (difficulty >= 1 && alongExtent >= 3.5f)
+                {
+                    Vector3 landingSidePos = roofCenter - forward * (alongExtent * 0.55f) - rightDir * (sideSign * Mathf.Min(1.5f, usableSide * 0.8f));
+                    TrySpawnSneakyMine(assets, bucket, landingSidePos, forward, SneakySpotKind.LandingSide, difficulty, rng, stats, nycSurfaceRoot);
+                }
+                if (difficulty >= 2 && alongExtent >= 3.5f)
+                {
+                    Vector3 exitCornerPos = roofCenter + forward * (alongExtent * 0.62f) + rightDir * (sideSign * Mathf.Min(1.5f, usableSide * 0.8f));
+                    TrySpawnSneakyMine(assets, bucket, exitCornerPos, forward, SneakySpotKind.CornerEdge, difficulty, rng, stats, nycSurfaceRoot);
+                }
             }
         }
 
@@ -1608,30 +1655,26 @@ namespace OnlyUp.EditorTools
             // 貨櫃起跳邊緣擺放三角錐標界
             PlaceEdgeCones(assets, bucket, roofCenter - nextDir * (size.z * 0.44f), nextDir, size.x * 0.40f, stats);
 
-            // 貨櫃頂部實例化高密度尖刺陣列、一般地雷、水泥護欄與詭雷（鎖定貼合此貨櫃實際 MeshCollider）
+            // 貨櫃頂部（窄平台 ~2.5m）：尖刺直接橫向覆蓋 95%~100% 寬度，強制正面起跳跨越（不增加高度與前後縱深）
             float sideSign = (rng.Next(2) == 0) ? 1f : -1f;
             if (difficulty == 0)
             {
-                // 前段：2 連尖刺陣列 + 1 顆地雷 + 落點旁詭雷
-                SpawnSpikeArray(assets, bucket, roofCenter, nextDir, right, count: 2, alongStep: 2.3f, lateralStagger: Mathf.Min(0.65f, size.x * 0.25f), rng, stats, surfRoot);
-                SpawnRealTrap(PickMinePrefab(assets, difficulty, rng), "Landmine", bucket, roofCenter + nextDir * (size.z * 0.24f) + right * (sideSign * 0.5f), rot, stats, expectedSurfaceRoot: surfRoot);
-                TrySpawnSneakyMine(assets, bucket, roofCenter - nextDir * (size.z * 0.30f) - right * (sideSign * 0.75f), nextDir, SneakySpotKind.LandingSide, difficulty, rng, stats, surfRoot);
+                SpawnFullWidthSpikeRow(assets, bucket, roofCenter - nextDir * 1.4f, nextDir, right, size.x, useAltVariant: false, rng, stats, surfRoot);
+                SpawnRealTrap(PickMinePrefab(assets, difficulty, rng), "Landmine", bucket, roofCenter + nextDir * (size.z * 0.24f), rot, stats, expectedSurfaceRoot: surfRoot);
+                TrySpawnSneakyMine(assets, bucket, roofCenter - nextDir * (size.z * 0.32f) - right * (sideSign * 0.55f), nextDir, SneakySpotKind.LandingSide, difficulty, rng, stats, surfRoot);
             }
             else if (difficulty == 1)
             {
-                // 中段：3 連尖刺陣列 + 地雷 + 水泥護欄（自動在護欄後方放詭雷）
-                SpawnSpikeArray(assets, bucket, roofCenter - nextDir * (size.z * 0.12f), nextDir, right, count: 3, alongStep: 2.1f, lateralStagger: Mathf.Min(0.75f, size.x * 0.26f), rng, stats, surfRoot);
-                SpawnRealTrap(PickMinePrefab(assets, difficulty, rng), "Landmine", bucket, roofCenter - nextDir * (size.z * 0.30f) + right * (sideSign * 0.65f), rot, stats, expectedSurfaceRoot: surfRoot);
-                PlaceConcreteBarrier(assets, bucket, roofCenter + nextDir * (size.z * 0.18f) - right * (size.x * 0.18f), nextDir, Mathf.Min(1.55f, size.x * 0.48f), difficulty, rng, stats, surfRoot);
+                SpawnFullWidthSpikeRow(assets, bucket, roofCenter - nextDir * 2.2f, nextDir, right, size.x, useAltVariant: false, rng, stats, surfRoot);
+                SpawnFullWidthSpikeRow(assets, bucket, roofCenter + nextDir * 1.2f, nextDir, right, size.x, useAltVariant: true, rng, stats, surfRoot);
+                SpawnRealTrap(PickMinePrefab(assets, difficulty, rng), "Landmine", bucket, roofCenter - nextDir * (size.z * 0.34f), rot, stats, expectedSurfaceRoot: surfRoot);
             }
             else
             {
-                // 後段：3 連尖刺陣列 + 雙地雷 + 雷射 + 水泥護欄(附護欄後詭雷) + 落點旁詭雷
-                SpawnSpikeArray(assets, bucket, roofCenter, nextDir, right, count: 3, alongStep: 2.3f, lateralStagger: Mathf.Min(0.75f, size.x * 0.28f), rng, stats, surfRoot);
-                SpawnRealTrap(assets.LaserTimed, "Laser_Timed", bucket, roofCenter, rot, stats, expectedSurfaceRoot: surfRoot);
-                SpawnRealTrap(PickMinePrefab(assets, difficulty, rng), "Landmine", bucket, roofCenter + nextDir * (size.z * 0.30f) + right * (sideSign * 0.65f), rot, stats, expectedSurfaceRoot: surfRoot);
-                TrySpawnSneakyMine(assets, bucket, roofCenter - nextDir * (size.z * 0.32f) - right * (sideSign * 0.75f), nextDir, SneakySpotKind.LandingSide, difficulty, rng, stats, surfRoot);
-                PlaceConcreteBarrier(assets, bucket, roofCenter + nextDir * (size.z * 0.12f) - right * (size.x * 0.18f), nextDir, Mathf.Min(1.55f, size.x * 0.48f), difficulty, rng, stats, surfRoot);
+                SpawnFullWidthSpikeRow(assets, bucket, roofCenter - nextDir * 2.6f, nextDir, right, size.x, useAltVariant: false, rng, stats, surfRoot);
+                SpawnRealTrap(PickMinePrefab(assets, difficulty, rng), "Landmine", bucket, roofCenter, rot, stats, expectedSurfaceRoot: surfRoot);
+                SpawnFullWidthSpikeRow(assets, bucket, roofCenter + nextDir * 2.4f, nextDir, right, size.x, useAltVariant: true, rng, stats, surfRoot);
+                TrySpawnSneakyMine(assets, bucket, roofCenter - nextDir * (size.z * 0.36f) - right * (sideSign * 0.50f), nextDir, SneakySpotKind.LandingSide, difficulty, rng, stats, surfRoot);
             }
 
             stats.ShippingContainerFlatCount++;
@@ -1687,13 +1730,14 @@ namespace OnlyUp.EditorTools
             RegisterProtectedCorridor(takeoffEdge, entryTop, 4.5f, 4.5f);
             RegisterProtectedCorridor(entryTop, rootPos + (yawRot * localTopRoof), size.x + 2.5f, 5.0f);
 
-            // 傾斜貨櫃上依難度擺放尖刺、地雷與定時雷射（皆經 SnapToSurface 貼齊實際貨櫃 MeshCollider）
+            // 傾斜貨櫃上擺放全寬尖刺、置中地雷與定時雷射（尖刺覆蓋 95%~100% 寬度，無法側邊偷繞）
             Transform surfRoot = tiltRoot.transform;
-            Vector3 lowWorld  = rootPos + yawRot * (tiltRot * new Vector3(-0.55f, size.y * 0.5f, -size.z * 0.22f));
-            Vector3 midWorld  = rootPos + yawRot * (tiltRot * new Vector3( 0.0f,  size.y * 0.5f,  0.0f));
-            Vector3 highWorld = rootPos + yawRot * (tiltRot * new Vector3( 0.55f, size.y * 0.5f,  size.z * 0.22f));
+            Vector3 slopeRight = yawRot * Vector3.right;
+            Vector3 lowWorld  = rootPos + yawRot * (tiltRot * new Vector3(0f, size.y * 0.5f, -size.z * 0.22f));
+            Vector3 midWorld  = rootPos + yawRot * (tiltRot * new Vector3(0f, size.y * 0.5f,  0.0f));
+            Vector3 highWorld = rootPos + yawRot * (tiltRot * new Vector3(0f, size.y * 0.5f,  size.z * 0.22f));
 
-            SpawnRealTrap(assets.FloorSpikeA, "FloorSpike", bucket, lowWorld, yawRot, stats, expectedSurfaceRoot: surfRoot);
+            SpawnFullWidthSpikeRow(assets, bucket, lowWorld, nextDir, slopeRight, size.x, useAltVariant: false, null, stats, surfRoot);
             if (difficulty >= 1)
             {
                 SpawnRealTrap(assets.LaserTimed, "Laser_Timed", bucket, midWorld, yawRot, stats, expectedSurfaceRoot: surfRoot);
@@ -1701,7 +1745,7 @@ namespace OnlyUp.EditorTools
             }
             if (difficulty >= 2)
             {
-                Vector3 topEdgeCorner = rootPos + yawRot * (tiltRot * new Vector3(-0.75f, size.y * 0.5f, size.z * 0.36f));
+                Vector3 topEdgeCorner = rootPos + yawRot * (tiltRot * new Vector3(-0.55f, size.y * 0.5f, size.z * 0.36f));
                 TrySpawnSneakyMine(assets, bucket, topEdgeCorner, nextDir, SneakySpotKind.CornerEdge, difficulty, null, stats, surfRoot);
             }
 
@@ -1756,28 +1800,27 @@ namespace OnlyUp.EditorTools
             // 車頭與車尾放三角錐標記起跳邊界
             PlaceEdgeCones(assets, bucket, roofCenter + nextDir * (size.z * 0.45f), nextDir, size.x * 0.38f, stats);
 
+            // 水平地鐵車頂（~3.0m 寬）：尖刺直接拉滿車頂 95%~100% 寬度，搭配雷射與地雷強制正面跳躍
             float sideSign = (rng.Next(2) == 0) ? 1f : -1f;
             if (difficulty == 0)
             {
-                SpawnSpikeArray(assets, bucket, roofCenter - nextDir * (size.z * 0.08f), nextDir, right, count: 2, alongStep: 2.4f, lateralStagger: 0.55f, rng, stats, surfRoot);
+                SpawnFullWidthSpikeRow(assets, bucket, roofCenter - nextDir * (size.z * 0.16f), nextDir, right, size.x, useAltVariant: false, rng, stats, surfRoot);
                 SpawnRealTrap(assets.LaserTimed, "Laser_Timed", bucket, roofCenter + nextDir * spanZ, rot, stats, expectedSurfaceRoot: surfRoot);
-                TrySpawnSneakyMine(assets, bucket, roofCenter - nextDir * (size.z * 0.34f) + right * (sideSign * 0.75f), nextDir, SneakySpotKind.LandingSide, difficulty, rng, stats, surfRoot);
+                TrySpawnSneakyMine(assets, bucket, roofCenter - nextDir * (size.z * 0.36f) + right * (sideSign * 0.45f), nextDir, SneakySpotKind.LandingSide, difficulty, rng, stats, surfRoot);
             }
             else if (difficulty == 1)
             {
-                SpawnSpikeArray(assets, bucket, roofCenter, nextDir, right, count: 3, alongStep: 2.3f, lateralStagger: 0.65f, rng, stats, surfRoot);
-                SpawnRealTrap(PickMinePrefab(assets, difficulty, rng), "Landmine", bucket, roofCenter - nextDir * spanZ + right * (sideSign * 0.6f), rot, stats, expectedSurfaceRoot: surfRoot);
-                SpawnRealTrap(assets.LaserTimed, "Laser_Timed", bucket, roofCenter + nextDir * spanZ, rot, stats, expectedSurfaceRoot: surfRoot);
-                TrySpawnSneakyMine(assets, bucket, roofCenter + nextDir * (size.z * 0.36f) - right * (sideSign * 0.75f), nextDir, SneakySpotKind.CornerEdge, difficulty, rng, stats, surfRoot);
+                SpawnFullWidthSpikeRow(assets, bucket, roofCenter - nextDir * (size.z * 0.22f), nextDir, right, size.x, useAltVariant: false, rng, stats, surfRoot);
+                SpawnRealTrap(PickMinePrefab(assets, difficulty, rng), "Landmine", bucket, roofCenter, rot, stats, expectedSurfaceRoot: surfRoot);
+                SpawnFullWidthSpikeRow(assets, bucket, roofCenter + nextDir * (size.z * 0.22f), nextDir, right, size.x, useAltVariant: true, rng, stats, surfRoot);
+                TrySpawnSneakyMine(assets, bucket, roofCenter + nextDir * (size.z * 0.38f) - right * (sideSign * 0.45f), nextDir, SneakySpotKind.CornerEdge, difficulty, rng, stats, surfRoot);
             }
             else
             {
-                SpawnSpikeArray(assets, bucket, roofCenter, nextDir, right, count: 4, alongStep: 2.2f, lateralStagger: 0.7f, rng, stats, surfRoot);
-                SpawnRealTrap(assets.LaserTimed, "Laser_Timed", bucket, roofCenter - nextDir * spanZ, rot, stats, expectedSurfaceRoot: surfRoot);
-                SpawnRealTrap(PickMinePrefab(assets, difficulty, rng), "Landmine", bucket, roofCenter - right * (sideSign * 0.65f), rot, stats, expectedSurfaceRoot: surfRoot);
-                SpawnRealTrap(assets.LaserTimed, "Laser_Timed", bucket, roofCenter + nextDir * spanZ, rot, stats, expectedSurfaceRoot: surfRoot);
-                TrySpawnSneakyMine(assets, bucket, roofCenter - nextDir * (size.z * 0.35f) + right * (sideSign * 0.75f), nextDir, SneakySpotKind.LandingSide, difficulty, rng, stats, surfRoot);
-                TrySpawnSneakyMine(assets, bucket, roofCenter + nextDir * (size.z * 0.36f) - right * (sideSign * 0.75f), nextDir, SneakySpotKind.CornerEdge, difficulty, rng, stats, surfRoot);
+                SpawnFullWidthSpikeRow(assets, bucket, roofCenter - nextDir * (size.z * 0.26f), nextDir, right, size.x, useAltVariant: false, rng, stats, surfRoot);
+                SpawnRealTrap(assets.LaserTimed, "Laser_Timed", bucket, roofCenter - nextDir * 0.4f, rot, stats, expectedSurfaceRoot: surfRoot);
+                SpawnFullWidthSpikeRow(assets, bucket, roofCenter + nextDir * (size.z * 0.22f), nextDir, right, size.x, useAltVariant: true, rng, stats, surfRoot);
+                SpawnRealTrap(PickMinePrefab(assets, difficulty, rng), "Landmine", bucket, roofCenter + nextDir * (size.z * 0.38f), rot, stats, expectedSurfaceRoot: surfRoot);
             }
 
             stats.SubwayHorizontalCount++;
@@ -1833,13 +1876,14 @@ namespace OnlyUp.EditorTools
             RegisterProtectedCorridor(takeoffEdge, entryTopPoint, 4.5f, 4.5f);
             RegisterProtectedCorridor(entryTopPoint, rootPos + (yawRot * localTopRoof), size.x + 2.5f, 5.0f);
 
-            // 微傾爬升車廂上依難度擺放尖刺、地雷與雷射（自動貼齊車廂實際 MeshCollider）
+            // 微傾爬升車廂上擺放全寬尖刺（覆蓋 95%~100% 車寬）、置中雷射與地雷
             Transform surfRoot = tiltRoot.transform;
-            Vector3 lowWorld  = rootPos + yawRot * (tiltRot * new Vector3( 0.55f, size.y * 0.5f, -size.z * 0.24f));
-            Vector3 midWorld  = rootPos + yawRot * (tiltRot * new Vector3( 0.0f,  size.y * 0.5f,  0.0f));
-            Vector3 highWorld = rootPos + yawRot * (tiltRot * new Vector3(-0.55f, size.y * 0.5f,  size.z * 0.24f));
+            Vector3 slopeRight = yawRot * Vector3.right;
+            Vector3 lowWorld  = rootPos + yawRot * (tiltRot * new Vector3(0f, size.y * 0.5f, -size.z * 0.24f));
+            Vector3 midWorld  = rootPos + yawRot * (tiltRot * new Vector3(0f, size.y * 0.5f,  0.0f));
+            Vector3 highWorld = rootPos + yawRot * (tiltRot * new Vector3(0f, size.y * 0.5f,  size.z * 0.24f));
 
-            SpawnRealTrap(assets.FloorSpikeA, "FloorSpike", bucket, lowWorld, yawRot, stats, expectedSurfaceRoot: surfRoot);
+            SpawnFullWidthSpikeRow(assets, bucket, lowWorld, nextDir, slopeRight, size.x, useAltVariant: false, null, stats, surfRoot);
             if (difficulty >= 1)
             {
                 SpawnRealTrap(assets.LaserTimed, "Laser_Timed", bucket, midWorld, yawRot, stats, expectedSurfaceRoot: surfRoot);
@@ -1982,9 +2026,20 @@ namespace OnlyUp.EditorTools
                 Mathf.Max(2.2f, scaledBounds.size.y),
                 Mathf.Max(10.0f, scaledBounds.size.z));
 
-            // 套用 10°~16° 上坡傾角（X 軸負角讓 +Z 方向穩定抬升，完全符合 ThirdPersonParkourController 坡度上限）
-            Quaternion tiltRot = Quaternion.Euler(tiltAngleX, 0f, 0f);
+            // 套用 15°~20° 上坡傾角（X 軸負角讓 +Z 方向穩定抬升，完全符合側面大斜坡跑道規格）
+            float clampedSlopeAngleX = -Mathf.Clamp(Mathf.Abs(tiltAngleX), 15.0f, 20.0f);
+            Quaternion tiltRot = Quaternion.Euler(clampedSlopeAngleX, 0f, 0f);
             body.transform.localRotation = tiltRot;
+
+            // 在放倒側面補上薄型透明平滑 BoxCollider，防止窗框／陽台凹凸卡腳
+            GameObject deck = new GameObject("ToppledFacade_WalkableDeck");
+            deck.transform.SetParent(body.transform, false);
+            deck.transform.localPosition = new Vector3(0f, fittedSize.y * 0.5f - 0.14f, 0f);
+            deck.transform.localRotation = Quaternion.identity;
+            deck.layer = 0;
+            BoxCollider deckCol = deck.AddComponent<BoxCollider>();
+            deckCol.size = new Vector3(fittedSize.x * 0.96f, 0.30f, fittedSize.z * 0.98f);
+            deckCol.isTrigger = false;
 
             Vector3 localBottomTop = tiltRot * new Vector3(0f, fittedSize.y * 0.5f, -fittedSize.z * 0.5f);
             Vector3 localTopTop    = tiltRot * new Vector3(0f, fittedSize.y * 0.5f,  fittedSize.z * 0.5f);
@@ -2042,12 +2097,19 @@ namespace OnlyUp.EditorTools
                 platformWidth: fittedSize.x, platformLength: fittedSize.z,
                 difficulty: difficulty, isRollingLogSlope: spawnRollingLog, rng: rng, stats: stats);
 
-            // 2. 兩道封鎖線之間的中段補上額外壓力陷阱與起落點旁詭雷（皆通過五點貼地與最小間距檢查）
-            if (difficulty >= 1)
+            // 2. 兩道封鎖線之間的中段補上 Zig-Zag 交錯防繞路陷阱與起落點旁詭雷
+            if (difficulty >= 1 && !spawnRollingLog)
             {
-                SpawnSpikeArray(
-                    assets, bucket, surfPt(0f, spawnRollingLog ? -0.4f : 0f), slopeFwd, slopeRight,
-                    count: 2, alongStep: 2.2f, lateralStagger: Mathf.Min(1.2f, halfW - 1.5f), rng, stats, surfRoot);
+                SpawnZigZagAntiBypassRow(
+                    assets, bucket, surfRoot, surfPt,
+                    travelForward: nextDir, platformWidth: fittedSize.x, centerAlongZ: 0f,
+                    difficulty: difficulty, rng: rng, stats: stats);
+            }
+            else if (difficulty >= 1 && spawnRollingLog)
+            {
+                SpawnFullWidthSpikeRow(
+                    assets, bucket, surfPt(0f, -0.4f), nextDir, slopeRight,
+                    Mathf.Min(fittedSize.x, 4.6f), useAltVariant: false, rng, stats, surfRoot);
             }
 
             if (difficulty >= 2)
@@ -2118,24 +2180,24 @@ namespace OnlyUp.EditorTools
                 platformWidth: width, platformLength: length,
                 difficulty: difficulty, isRollingLogSlope: false, rng: rng, stats: stats);
 
-            // 2. 兩道 S 型封鎖線之間的中段區域擺放旋轉木／地雷與進出口詭雷
+            // 2. 兩道 S 型封鎖線之間的中段區域補上「前左、後右」Zig-Zag 交錯防繞路陷阱與旋轉木／詭雷
             float sideSign = (rng.Next(2) == 0) ? 1f : -1f;
+            Func<float, float, Vector3> deckSurfPt = (lx, lz) => topCenter + right * lx + fwd * lz;
             if (difficulty == 0)
             {
-                SpawnRealTrap(PickMinePrefab(assets, difficulty, rng), "Landmine", bucket, topCenter + right * (sideSign * 1.4f), rot, stats, expectedSurfaceRoot: surfRoot);
+                SpawnZigZagAntiBypassRow(assets, bucket, surfRoot, deckSurfPt, fwd, width, 0f, difficulty, rng, stats);
                 TrySpawnSneakyMine(assets, bucket, topCenter - fwd * 4.6f + right * (sideSign * 1.6f), fwd, SneakySpotKind.LandingSide, difficulty, rng, stats, surfRoot);
             }
             else if (difficulty == 1)
             {
                 SpawnRealTrap(assets.CrossWoodTrap, "CrossWood", bucket, topCenter, rot, stats, expectedSurfaceRoot: surfRoot);
-                SpawnRealTrap(PickMinePrefab(assets, difficulty, rng), "Landmine", bucket, topCenter + right * (sideSign * 3.0f), rot, stats, expectedSurfaceRoot: surfRoot);
+                SpawnZigZagAntiBypassRow(assets, bucket, surfRoot, deckSurfPt, fwd, width, 0f, difficulty, rng, stats);
                 TrySpawnSneakyMine(assets, bucket, topCenter + right * 4.2f + fwd * 4.6f, fwd, SneakySpotKind.CornerEdge, difficulty, rng, stats, surfRoot);
             }
             else
             {
                 SpawnRealTrap(assets.CrossWoodTrap, "CrossWood", bucket, topCenter, rot, stats, expectedSurfaceRoot: surfRoot);
-                SpawnRealTrap(PickMinePrefab(assets, difficulty, rng), "Landmine", bucket, topCenter - right * 2.8f, rot, stats, expectedSurfaceRoot: surfRoot);
-                SpawnRealTrap(PickMinePrefab(assets, difficulty, rng), "Landmine", bucket, topCenter + right * 2.8f, rot, stats, expectedSurfaceRoot: surfRoot);
+                SpawnZigZagAntiBypassRow(assets, bucket, surfRoot, deckSurfPt, fwd, width, 0f, difficulty, rng, stats);
                 TrySpawnSneakyMine(assets, bucket, topCenter - fwd * 4.7f + right * (sideSign * 1.6f), fwd, SneakySpotKind.LandingSide, difficulty, rng, stats, surfRoot);
                 TrySpawnSneakyMine(assets, bucket, topCenter + fwd * 4.7f - right * (sideSign * 4.0f), fwd, SneakySpotKind.CornerEdge, difficulty, rng, stats, surfRoot);
             }
@@ -2224,24 +2286,24 @@ namespace OnlyUp.EditorTools
             Vector3 right = go.transform.right;
             Transform surfRoot = go.transform;
 
-            // 窄平衡木寬度為 2.0m（雷射底座寬 3.3m 會懸空被五點檢查剔除），改以貼合寬度的尖刺陣列與地雷／詭雷為主
+            // 窄平衡木寬度為 2.0m：尖刺等比拉寬至覆蓋 96%~100% 平衡木寬度（高度與前後跳距不變），完全無法貼邊繞過
             if (difficulty == 0)
             {
-                SpawnRealTrap(assets.FloorSpikeA, "FloorSpike", bucket, topCenter - fwd * 2.0f, rot, stats, expectedSurfaceRoot: surfRoot);
+                SpawnFullWidthSpikeRow(assets, bucket, topCenter - fwd * 2.0f, fwd, right, width, useAltVariant: false, null, stats, surfRoot);
                 SpawnRealTrap(PickMinePrefab(assets, difficulty, null), "Landmine", bucket, topCenter + fwd * 2.0f, rot, stats, expectedSurfaceRoot: surfRoot);
             }
             else if (difficulty == 1)
             {
-                SpawnRealTrap(assets.FloorSpikeA, "FloorSpike", bucket, topCenter - fwd * 2.8f, rot, stats, expectedSurfaceRoot: surfRoot);
-                SpawnRealTrap(assets.FloorSpikeB ?? assets.FloorSpikeA, "FloorSpike", bucket, topCenter + fwd * 0.2f, rot, stats, expectedSurfaceRoot: surfRoot);
-                SpawnRealTrap(assets.LandmineDelayed ?? assets.LandmineInstant, "Landmine", bucket, topCenter + fwd * 3.0f + right * 0.25f, rot, stats, expectedSurfaceRoot: surfRoot);
+                SpawnFullWidthSpikeRow(assets, bucket, topCenter - fwd * 2.8f, fwd, right, width, useAltVariant: false, null, stats, surfRoot);
+                SpawnFullWidthSpikeRow(assets, bucket, topCenter + fwd * 0.4f, fwd, right, width, useAltVariant: true, null, stats, surfRoot);
+                SpawnRealTrap(assets.LandmineDelayed ?? assets.LandmineInstant, "Landmine", bucket, topCenter + fwd * 3.2f, rot, stats, expectedSurfaceRoot: surfRoot);
             }
             else
             {
-                SpawnRealTrap(assets.FloorSpikeA, "FloorSpike", bucket, topCenter - fwd * 3.2f, rot, stats, expectedSurfaceRoot: surfRoot);
-                SpawnRealTrap(assets.LandmineInstant ?? assets.LandmineDelayed, "Landmine", bucket, topCenter - fwd * 0.6f - right * 0.2f, rot, stats, expectedSurfaceRoot: surfRoot);
-                SpawnRealTrap(assets.FloorSpikeB ?? assets.FloorSpikeA, "FloorSpike", bucket, topCenter + fwd * 1.8f, rot, stats, expectedSurfaceRoot: surfRoot);
-                TrySpawnSneakyMine(assets, bucket, topCenter + fwd * 4.2f - right * 0.30f, fwd, SneakySpotKind.CornerEdge, difficulty, null, stats, surfRoot);
+                SpawnFullWidthSpikeRow(assets, bucket, topCenter - fwd * 3.2f, fwd, right, width, useAltVariant: false, null, stats, surfRoot);
+                SpawnRealTrap(assets.LandmineInstant ?? assets.LandmineDelayed, "Landmine", bucket, topCenter - fwd * 0.4f, rot, stats, expectedSurfaceRoot: surfRoot);
+                SpawnFullWidthSpikeRow(assets, bucket, topCenter + fwd * 2.2f, fwd, right, width, useAltVariant: true, null, stats, surfRoot);
+                TrySpawnSneakyMine(assets, bucket, topCenter + fwd * 4.4f, fwd, SneakySpotKind.CornerEdge, difficulty, null, stats, surfRoot);
             }
 
             stats.TrapPlatformCount++;
@@ -2304,10 +2366,15 @@ namespace OnlyUp.EditorTools
 
             if (spawnMidHazard)
             {
-                Vector3 lowSlope  = rampRootPos + worldYawRot * (slopeRot * new Vector3(-1.05f, PlatformThickness * 0.5f, -2.6f));
-                Vector3 highSlope = rampRootPos + worldYawRot * (slopeRot * new Vector3( 1.05f, PlatformThickness * 0.5f,  2.0f));
-                SpawnRealTrap(assets.FloorSpikeA, "FloorSpike", bucket, lowSlope, worldYawRot, stats, expectedSurfaceRoot: surfRoot);
-                SpawnRealTrap(difficulty >= 1 ? (assets.LandmineInstant ?? assets.LandmineDelayed) : (assets.LandmineDelayed ?? assets.LandmineInstant), "Landmine", bucket, highSlope, worldYawRot, stats, expectedSurfaceRoot: surfRoot);
+                Vector3 rampRight = worldYawRot * Vector3.right;
+                Vector3 lowSlope  = rampRootPos + worldYawRot * (slopeRot * new Vector3(0f, PlatformThickness * 0.5f, -2.6f));
+                Vector3 highSlopeL = rampRootPos + worldYawRot * (slopeRot * new Vector3(-1.05f, PlatformThickness * 0.5f, 1.6f));
+                Vector3 highSlopeR = rampRootPos + worldYawRot * (slopeRot * new Vector3( 1.05f, PlatformThickness * 0.5f, 3.2f));
+                // 下段全寬並排尖刺（覆蓋 5m 斜坡 96% 寬度），上段「前左、後右」交錯地雷封路
+                SpawnFullWidthSpikeRow(assets, bucket, lowSlope, nextDir, rampRight, RampWidth, useAltVariant: false, null, stats, surfRoot);
+                SpawnRealTrap(difficulty >= 1 ? (assets.LandmineInstant ?? assets.LandmineDelayed) : (assets.LandmineDelayed ?? assets.LandmineInstant), "Landmine", bucket, highSlopeL, worldYawRot, stats, expectedSurfaceRoot: surfRoot);
+                SpawnRealTrap(difficulty >= 1 ? (assets.LandmineInstant ?? assets.LandmineDelayed) : (assets.LandmineDelayed ?? assets.LandmineInstant), "Landmine", bucket, highSlopeR, worldYawRot, stats, expectedSurfaceRoot: surfRoot);
+                stats.ZigZagAntiBypassRowCount++;
             }
             else if (difficulty >= 1)
             {
@@ -2431,6 +2498,7 @@ namespace OnlyUp.EditorTools
         private static bool IsHitCloseToActualMeshRenderer(RaycastHit hit, float maxAirGap = 0.16f)
         {
             if (hit.collider == null) return false;
+            if (hit.collider.gameObject.name == "ToppledFacade_WalkableDeck") return true;
 
             MeshRenderer mr = hit.collider.GetComponent<MeshRenderer>();
             if (mr == null || !mr.enabled)
@@ -2476,6 +2544,7 @@ namespace OnlyUp.EditorTools
             out RaycastHit bestHit)
         {
             bestHit = default;
+            Physics.SyncTransforms();
             Vector3 rayOrigin = rayTarget + Vector3.up * 5.0f;
             RaycastHit[] hits = Physics.RaycastAll(rayOrigin, Vector3.down, 14.0f, ~0, QueryTriggerInteraction.Ignore);
 
@@ -2489,10 +2558,12 @@ namespace OnlyUp.EditorTools
                 if (ignoreRoot != null && h.collider.transform.IsChildOf(ignoreRoot)) continue;
                 if (h.normal.y < 0.45f) continue;
 
-                // 忽略其他陷阱與裝飾 Props
+                // 忽略其他陷阱、護欄、AntiJumpWall 與裝飾 Props
                 if (h.collider.GetComponentInParent<TrapBase>() != null ||
                     h.collider.GetComponentInParent<MovingTrap>() != null ||
                     h.collider.GetComponentInParent<RollingLogSpawner>() != null ||
+                    h.collider.gameObject.name.StartsWith("AntiJumpWall", StringComparison.OrdinalIgnoreCase) ||
+                    h.collider.gameObject.name.IndexOf("ChokeBarricade", StringComparison.OrdinalIgnoreCase) >= 0 ||
                     IsChildOfNamedContainer(h.collider.transform, "Props"))
                 {
                     continue;
@@ -2745,7 +2816,7 @@ namespace OnlyUp.EditorTools
         ///    以 Physics.OverlapBox 偵測是否穿模進屋頂機房／水塔／女兒牆／其他實體護欄；
         /// 2) 檢查是否與已放置的陷阱與護欄 Bounds（外擴 0.2m 安全緩衝）重疊，徹底杜絕護欄插進尖刺。
         /// </summary>
-        private static bool IsAreaClear(GameObject obj, bool usePivotAsBase, bool checkPlacedBounds, bool isBarrier, bool allowFlushWithLaser = false)
+        private static bool IsAreaClear(GameObject obj, bool usePivotAsBase, bool checkPlacedBounds, bool isBarrier, bool allowFlushWithLaser = false, bool allowAdjacentFlushTrap = false)
         {
             if (obj == null) return false;
             Physics.SyncTransforms();
@@ -2769,10 +2840,10 @@ namespace OnlyUp.EditorTools
                 float worldAboveFloorH = Mathf.Max(0.55f, (topLocalY - floorLocalY) * syAbs);
 
                 const float bottomLift = 0.15f;
-                const float horizInset = 0.05f;
+                float horizInset = (isBarrier && allowFlushWithLaser) ? 0.12f : 0.05f;
                 float testH = Mathf.Max(0.32f, worldAboveFloorH - bottomLift - 0.04f);
                 float testW = Mathf.Max(0.16f, worldW - horizInset * 2f);
-                float testD = Mathf.Max(0.16f, worldD - horizInset * 2f);
+                float testD = Mathf.Max(0.16f, worldD - 0.10f);
 
                 float testCenterLocalY = floorLocalY + (bottomLift + testH * 0.5f) / syAbs;
                 Vector3 testCenterLocal = new Vector3(
@@ -2794,7 +2865,7 @@ namespace OnlyUp.EditorTools
                     Mathf.Max(0.10f, b.extents.z - 0.05f));
             }
 
-            // 1) Physics.OverlapBox 偵測實體穿模（屋頂機房、樓梯間、水塔、女兒牆、其他已放置護欄等）
+            // 1) Physics.OverlapBox 偵測實體穿模（屋頂機房、樓梯間、水塔、女兒牆、其他實體）
             Collider[] hits = Physics.OverlapBox(
                 testCenterWorld,
                 testHalfExtents,
@@ -2808,6 +2879,17 @@ namespace OnlyUp.EditorTools
                 if (h == null || !h.enabled || h.isTrigger) continue;
                 if (h.transform.IsChildOf(obj.transform)) continue;
                 if (h.name.StartsWith("BottomCap", StringComparison.Ordinal)) continue;
+
+                // 同一道封鎖線的護欄必須無縫貼合雷射柱與相鄰封鎖護欄（避免 0.05~0.14m 貼邊重疊被誤判穿模而出現縫隙）
+                if (isBarrier && allowFlushWithLaser)
+                {
+                    if (h.name.StartsWith("AntiJumpWall", StringComparison.Ordinal) ||
+                        h.GetComponentInParent<LaserBarrierTrap>() != null ||
+                        IsChildOfPrefix(h.transform, "ChokeBarricade_"))
+                    {
+                        continue;
+                    }
+                }
 
                 // 偵測到任何高於地板 0.15m 的非自身實體碰撞體，即判定穿模
                 return false;
@@ -2830,12 +2912,22 @@ namespace OnlyUp.EditorTools
 
                     if (isBarrier && entry.IsBarrier)
                     {
-                        // 同一道封鎖線並排的水泥護欄允許緊貼相鄰，僅擋真正重疊穿模
+                        // 同一道封鎖線並排的水泥護欄允許無縫緊貼相鄰，僅擋真正重疊穿模
+                        checkBounds.Expand(allowFlushWithLaser ? -0.28f : -0.18f);
+                    }
+                    else if (isBarrier && allowFlushWithLaser)
+                    {
+                        // 封鎖護欄緊貼通道內尖刺／地雷邊緣時不留 > 0.2m 縫隙，僅禁止真正插進陷阱內
+                        checkBounds.Expand(-0.04f);
+                    }
+                    else if (!isBarrier && allowAdjacentFlushTrap && !entry.IsBarrier && !entry.IsLaser)
+                    {
+                        // 並排全寬尖刺或 Zig-Zag 並排地雷允許邊緣緊貼覆蓋不留縫隙，僅禁止大幅重疊
                         checkBounds.Expand(-0.18f);
                     }
                     else
                     {
-                        // 陷阱與護欄／陷阱與陷阱之間保留 0.2m 安全緩衝（兩側合計擴張 0.40m）
+                        // 一般陷阱與護欄／陷阱與陷阱之間保留 0.2m 安全緩衝（兩側合計擴張 0.40m）
                         checkBounds.Expand(0.40f);
                     }
 
@@ -2847,6 +2939,16 @@ namespace OnlyUp.EditorTools
             }
 
             return true;
+        }
+
+        private static bool IsChildOfPrefix(Transform tr, string namePrefix)
+        {
+            while (tr != null)
+            {
+                if (tr.name.StartsWith(namePrefix, StringComparison.Ordinal)) return true;
+                tr = tr.parent;
+            }
+            return false;
         }
 
         private enum PlacementAttemptResult
@@ -2879,7 +2981,8 @@ namespace OnlyUp.EditorTools
             float maxVerticalSnap,
             PlacementStats stats,
             bool allowNudge = true,
-            bool allowFlushWithLaser = false)
+            bool allowFlushWithLaser = false,
+            bool allowAdjacentFlushTrap = false)
         {
             Vector3 flatFwd = FlattenDirection(forwardDir);
             Vector3 flatRight = Vector3.Cross(Vector3.up, flatFwd).normalized;
@@ -2937,7 +3040,7 @@ namespace OnlyUp.EditorTools
 
                 everGrounded = true;
 
-                if (IsAreaClear(obj, usePivotAsBase, checkPlacedBounds, isBarrier, allowFlushWithLaser))
+                if (IsAreaClear(obj, usePivotAsBase, checkPlacedBounds, isBarrier, allowFlushWithLaser, allowAdjacentFlushTrap))
                 {
                     if (attempt > 0)
                     {
@@ -3006,6 +3109,53 @@ namespace OnlyUp.EditorTools
         /// 2) 強制通道內塞入雷射牆、雙排尖刺或地雷（保證可透過跳躍或抓時機通過，絕不卡死）；
         /// 3) 最外側若因護欄寬度或地形限制仍留有 > 1.2m 縫隙，自動補上尖刺或地雷杜絕貼牆偷渡。
         /// </summary>
+        /// <summary>
+        /// 實測指定縱向位置 alongZ 處的平台實際可站立左右邊界（actualLeftX ~ actualRightX），
+        /// 確保不規則大樓屋頂或斜平台的左右護欄都能精準從實際邊緣（微凸出 +0.25m）開始封死，不留任何 > 0.2m 縫隙。
+        /// </summary>
+        private static void MeasurePlatformLateralEdgesAtZ(
+            Transform expectedSurfaceRoot,
+            Func<float, float, Vector3> getSurfacePoint,
+            float nominalHalfW,
+            float alongZ,
+            out float actualLeftX,
+            out float actualRightX)
+        {
+            actualLeftX = -nominalHalfW;
+            actualRightX = nominalHalfW;
+            if (expectedSurfaceRoot == null) return;
+
+            float maxSearch = nominalHalfW + 0.6f;
+            const float step = 0.20f;
+            float foundLeft = 0f;
+            float foundRight = 0f;
+            bool anyLeft = false;
+            bool anyRight = false;
+
+            for (float x = 0f; x <= maxSearch; x += step)
+            {
+                if (TryRaycastWalkableSurface(getSurfacePoint(-x, alongZ), null, requireTrapWhitelist: true, requiredSurfaceRoot: expectedSurfaceRoot, out _))
+                {
+                    foundLeft = -x;
+                    anyLeft = true;
+                }
+                if (TryRaycastWalkableSurface(getSurfacePoint(x, alongZ), null, requireTrapWhitelist: true, requiredSurfaceRoot: expectedSurfaceRoot, out _))
+                {
+                    foundRight = x;
+                    anyRight = true;
+                }
+            }
+
+            if (anyLeft && Mathf.Abs(foundLeft) >= nominalHalfW * 0.45f)
+            {
+                actualLeftX = Mathf.Min(-nominalHalfW * 0.85f, foundLeft);
+            }
+            if (anyRight && foundRight >= nominalHalfW * 0.45f)
+            {
+                actualRightX = Mathf.Max(nominalHalfW * 0.85f, foundRight);
+            }
+        }
+
         private static void BuildWidePlatformChokeLines(
             ScannedAssets assets,
             ChunkBucket bucket,
@@ -3021,15 +3171,15 @@ namespace OnlyUp.EditorTools
             System.Random rng,
             PlacementStats stats)
         {
-            if (platformWidth <= 5.0f || expectedSurfaceRoot == null) return;
+            if (platformWidth <= 3.8f || expectedSurfaceRoot == null) return;
 
-            float halfW = platformWidth * 0.5f;
+            float nominalHalfW = platformWidth * 0.5f;
             int lineCount = platformLength >= 10.5f ? 2 : 1;
 
             // 強制通道寬度控制在 2.6m ~ 3.4m（滾木斜坡則收束至與滾木同寬，搭配兩側 AntiJumpWall 讓玩家完全無法貼邊繞過滾木）
             float channelWidth = isRollingLogSlope
                 ? Mathf.Clamp(platformWidth * 0.65f, 3.8f, 4.6f)
-                : Mathf.Clamp(platformWidth * 0.34f, 2.6f, 3.4f);
+                : Mathf.Clamp(platformWidth * 0.34f, 2.5f, 3.3f);
 
             float sSign = (rng != null && rng.Next(2) == 0) ? 1f : -1f;
 
@@ -3047,43 +3197,50 @@ namespace OnlyUp.EditorTools
                         : (isRollingLogSlope ? platformLength * 0.14f : platformLength * 0.24f);
                 }
 
+                // 實測此橫截線上的真實平台左右邊緣
+                MeasurePlatformLateralEdgesAtZ(expectedSurfaceRoot, getSurfacePoint, nominalHalfW, alongZ, out float actualLeftX, out float actualRightX);
+                float actualWidth = actualRightX - actualLeftX;
+                float actualMidX = (actualLeftX + actualRightX) * 0.5f;
+                float effectiveHalfW = actualWidth * 0.5f;
+                float effectiveChannelW = Mathf.Min(channelWidth, Mathf.Max(2.2f, actualWidth * 0.65f));
+
                 // 計算本道封鎖線的開口中心（兩道時左右交替形成 S 型動線；滾木斜坡維持近中央讓滾木沿主道滾下）
-                float openingCenterX = 0f;
-                if (lineCount == 2 && !isRollingLogSlope)
+                float openingCenterX = actualMidX;
+                if (lineCount == 2 && !isRollingLogSlope && actualWidth > 5.0f)
                 {
                     float dirSign = (lineIdx == 0) ? sSign : -sSign;
-                    float maxSafeOffset = Mathf.Max(0f, halfW - channelWidth * 0.5f - 1.35f);
-                    float desiredOffset = platformWidth >= 7.5f ? halfW * 0.42f : (platformWidth - channelWidth) * 0.28f;
-                    openingCenterX = dirSign * Mathf.Min(maxSafeOffset, desiredOffset);
+                    float maxSafeOffset = Mathf.Max(0f, effectiveHalfW - effectiveChannelW * 0.5f - 1.25f);
+                    float desiredOffset = actualWidth >= 7.5f ? effectiveHalfW * 0.42f : (actualWidth - effectiveChannelW) * 0.28f;
+                    openingCenterX = actualMidX + dirSign * Mathf.Min(maxSafeOffset, desiredOffset);
                 }
 
-                float openingLeft  = Mathf.Clamp(openingCenterX - channelWidth * 0.5f, -halfW + 0.3f, halfW - channelWidth);
-                float openingRight = openingLeft + channelWidth;
+                float openingLeft  = Mathf.Clamp(openingCenterX - effectiveChannelW * 0.5f, actualLeftX + 0.25f, actualRightX - effectiveChannelW);
+                float openingRight = openingLeft + effectiveChannelW;
                 float actualCenterX = (openingLeft + openingRight) * 0.5f;
 
-                // 1) 先在橫向基準線 alongZ 上建立強制通道陷阱（雷射柱或成排尖刺），鎖定同一基準線不前後偏移
+                // 1) 先在橫向基準線 alongZ 上建立強制通道陷阱（雷射柱或橫向拉滿通道的全寬尖刺），回傳實際左右邊界
                 FillForcedChokeChannel(
                     assets, bucket, expectedSurfaceRoot, getSurfacePoint,
                     travelForward, slopeForward, rightDir,
-                    actualCenterX, channelWidth, halfW, alongZ,
+                    actualCenterX, effectiveChannelW, actualLeftX, actualRightX, alongZ,
                     lineIdx, difficulty, isRollingLogSlope, rng, stats,
-                    out bool laserPlaced);
+                    out bool laserPlaced, out float trapLeftX, out float trapRightX);
 
-                // 若放了雷射牆，左右護欄的內緣直接對齊雷射柱（±TargetLaserPillarHalfX = ±1.95m）做到 0m 貼緊無縫隙！
-                float wingInnerLeft  = laserPlaced ? Mathf.Clamp(actualCenterX - TargetLaserPillarHalfX, -halfW, halfW) : openingLeft;
-                float wingInnerRight = laserPlaced ? Mathf.Clamp(actualCenterX + TargetLaserPillarHalfX, -halfW, halfW) : openingRight;
+                // 左右護欄內緣直接貼緊雷射柱或尖刺陷阱邊緣（杜絕任何 > 0.2m 縫隙）
+                float wingInnerLeft  = Mathf.Clamp(trapLeftX, actualLeftX, actualRightX);
+                float wingInnerRight = Mathf.Clamp(trapRightX, actualLeftX, actualRightX);
 
-                // 2) 左右護欄與雷射柱對齊在同一條橫向基準線 alongZ 上，從平台最外側（再微凸出 +0.2m）一路無縫延伸貼緊雷射柱兩側
+                // 2) 左右護欄與機關對齊在同一條橫向基準線 alongZ 上，從平台實際外緣微凸出 +0.25m 一路無縫延伸貼緊機關邊緣
                 FillChokeWing(
                     assets, bucket, expectedSurfaceRoot, getSurfacePoint,
                     travelForward, alongZ,
-                    wingStart: -halfW - ChokeEdgeOverhang, wingEnd: wingInnerLeft, isLeftOuterEdge: true,
+                    wingStart: actualLeftX - ChokeEdgeOverhang, wingEnd: wingInnerLeft, isLeftOuterEdge: true,
                     difficulty, rng, stats);
 
                 FillChokeWing(
                     assets, bucket, expectedSurfaceRoot, getSurfacePoint,
                     travelForward, alongZ,
-                    wingStart: wingInnerRight, wingEnd: halfW + ChokeEdgeOverhang, isLeftOuterEdge: false,
+                    wingStart: wingInnerRight, wingEnd: actualRightX + ChokeEdgeOverhang, isLeftOuterEdge: false,
                     difficulty, rng, stats);
 
                 stats.ChokeLineCount++;
@@ -3105,12 +3262,12 @@ namespace OnlyUp.EditorTools
             PlacementStats stats)
         {
             float wingSpan = wingEnd - wingStart;
-            if (wingSpan <= 0.25f) return;
+            if (wingSpan <= 0.18f) return;
 
             Quaternion trapRot = Quaternion.LookRotation(FlattenDirection(travelForward), Vector3.up);
 
-            // 只要剩餘側翼寬度 > 0.25m（涵蓋外緣 +0.2m 凸出），皆以可彈性調整 X 軸寬度的水泥護欄緊密並排封死，杜絕任何 > 0.3m 縫隙
-            int segCount = Mathf.Max(1, Mathf.CeilToInt(wingSpan / 2.55f));
+            // 只要剩餘側翼寬度 > 0.18m（涵蓋外緣 +0.25m 凸出），皆以彈性 X 軸寬度水泥護欄緊密並排封死，杜絕任何 > 0.2m 縫隙
+            int segCount = Mathf.Max(1, Mathf.CeilToInt(wingSpan / 2.50f));
             float pieceW = wingSpan / segCount;
 
             float outermostCoveredX = isLeftOuterEdge ? wingEnd : wingStart;
@@ -3123,21 +3280,21 @@ namespace OnlyUp.EditorTools
                 float segCenterX = (segStart + segEnd) * 0.5f;
 
                 bool isOutermostSeg = (isLeftOuterEdge && i == 0) || (!isLeftOuterEdge && i == segCount - 1);
-                // 接地取樣點：最外側護欄因外端微凸出平台 +0.2m，取樣點稍微往平台內側收一點確保貼地成功，實體仍精準對齊 segCenterX 封死邊緣
+                // 接地取樣點：最外側護欄因外端微凸出平台 +0.25m，取樣點稍微往平台內側收一點確保貼地成功，實體仍精準對齊 segCenterX 封死邊緣
                 float sampleX = isOutermostSeg
-                    ? Mathf.Lerp(segCenterX, isLeftOuterEdge ? segEnd : segStart, 0.35f)
+                    ? Mathf.Lerp(segCenterX, isLeftOuterEdge ? segEnd : segStart, 0.38f)
                     : segCenterX;
 
                 bool addBehindSneaky = (difficulty >= 1) &&
                                        ((isLeftOuterEdge && i == segCount - 1) || (!isLeftOuterEdge && i == 0));
 
-                // 每段護欄寬度微加 +0.06m 消除相鄰縫隙並緊貼雷射柱兩側
+                // 每段護欄寬度微加 +0.14m 消除相鄰接縫並緊密貼合雷射柱／陷阱邊緣（保證縫隙 <= 0.2m）
                 bool placed = PlaceChokeBarricade(
                     assets, bucket,
                     targetPos: getSurfacePoint(segCenterX, alongZ),
                     groundSamplePos: getSurfacePoint(sampleX, alongZ),
                     travelForward: travelForward,
-                    targetWidth: pieceW + 0.06f,
+                    targetWidth: pieceW + 0.14f,
                     difficulty: difficulty,
                     spawnBehindSneakyMine: addBehindSneaky,
                     rng: rng, stats: stats, expectedSurfaceRoot: expectedSurfaceRoot);
@@ -3157,16 +3314,16 @@ namespace OnlyUp.EditorTools
                 }
             }
 
-            // 若因地形機房阻擋造成最外側仍留有 > 0.8m 未封鎖空間，補上防偷渡地雷／尖刺
+            // 若因地形機房阻擋造成最外側仍留有 > 0.20m 未封鎖空間，補上防偷渡地雷／尖刺
             float outerRemainingGap = isLeftOuterEdge
                 ? (outermostCoveredX - wingStart)
                 : (wingEnd - outermostCoveredX);
 
-            if (!anyPlaced || outerRemainingGap > 0.85f)
+            if (!anyPlaced || outerRemainingGap > MaxAllowedBarrierGap)
             {
                 float gapCenterX = isLeftOuterEdge
-                    ? (wingStart + Mathf.Min(outerRemainingGap, wingSpan) * 0.5f + 0.30f)
-                    : (wingEnd - Mathf.Min(outerRemainingGap, wingSpan) * 0.5f - 0.30f);
+                    ? (wingStart + Mathf.Min(outerRemainingGap, wingSpan) * 0.5f + 0.25f)
+                    : (wingEnd - Mathf.Min(outerRemainingGap, wingSpan) * 0.5f - 0.25f);
 
                 SpawnEdgeAntiSneakTrap(
                     assets, bucket, expectedSurfaceRoot,
@@ -3245,24 +3402,39 @@ namespace OnlyUp.EditorTools
 #endif
 
         /// <summary>
-        /// 在寬平台封鎖用 Concrete Barriers 上掛載子物件 AntiJumpWall（無 MeshRenderer，僅含 Default Layer BoxCollider）：
+        /// 在封路／導引用水泥護欄上掛載子物件 AntiJumpWall（無 MeshRenderer，僅含 Default Layer BoxCollider）：
         /// 1) 高度拉高至 7.0m，且底部直接貼齊護欄底座（localMin.y）向上延伸，防止高處跳越與踩頂；
         /// 2) 套用零摩擦力 PhysicsMaterial（dynamicFriction=0, staticFriction=0, frictionCombine=Minimum）防止貼牆卡住或攀爬；
-        /// 3) 寬度緊貼護欄本體、避開起落點半徑 2.5m 內。
+        /// 3) 寬度 100% 貼合護欄本體（不縮水留縫）。
         /// </summary>
-        private static void AttachAntiJumpInvisibleWall(GameObject barrierGo, PlacementStats stats, float wallHeight = AntiJumpWallHeight)
+        private static bool AttachAntiJumpInvisibleWall(
+            GameObject barrierGo,
+            PlacementStats stats,
+            float wallHeight = AntiJumpWallHeight,
+            bool ignoreTakeoffRadius = true)
         {
-            if (barrierGo == null) return;
-            if (barrierGo.transform.Find("AntiJumpWall") != null) return;
+            if (barrierGo == null) return false;
 
-            if (IsNearTakeoffOrLanding(barrierGo.transform.position, TakeoffLandingNoWallRadius))
+            Transform existing = barrierGo.transform.Find("AntiJumpWall");
+            if (existing != null)
             {
-                return;
+                BoxCollider existingCol = existing.GetComponent<BoxCollider>();
+                if (existingCol != null)
+                {
+                    existingCol.isTrigger = false;
+                    existingCol.sharedMaterial = GetOrCreateZeroFrictionPhysicsMaterial();
+                }
+                return false;
+            }
+
+            if (!ignoreTakeoffRadius && IsNearTakeoffOrLanding(barrierGo.transform.position, TakeoffLandingNoWallRadius))
+            {
+                return false;
             }
 
             if (!TryComputeLocalMeshBounds(barrierGo, out Vector3 localMin, out Vector3 localMax))
             {
-                return;
+                return false;
             }
 
             Vector3 localSize = localMax - localMin;
@@ -3273,11 +3445,11 @@ namespace OnlyUp.EditorTools
             float szAbs = Mathf.Max(0.001f, Mathf.Abs(lossy.z));
 
             float localWallHeight = wallHeight / syAbs;
-            // 嚴格貼合護欄寬厚（不凸出至雷射通道，也不留可鑽縫隙）
+            // 100% 緊貼護欄寬度，完全不留側邊縫隙
             float worldW = localSize.x * sxAbs;
             float worldD = localSize.z * szAbs;
-            float sizeX = Mathf.Max(0.25f, worldW - 0.04f) / sxAbs;
-            float sizeZ = Mathf.Max(0.25f, worldD - 0.04f) / szAbs;
+            float sizeX = Mathf.Max(0.25f, worldW) / sxAbs;
+            float sizeZ = Mathf.Max(0.25f, worldD) / szAbs;
 
             GameObject wallGo = new GameObject("AntiJumpWall");
             wallGo.layer = 0; // Default Layer
@@ -3294,6 +3466,38 @@ namespace OnlyUp.EditorTools
             col.sharedMaterial = GetOrCreateZeroFrictionPhysicsMaterial();
 
             if (stats != null) stats.AntiJumpWallCount++;
+            return true;
+        }
+
+        /// <summary>
+        /// 生成結尾全面巡檢 World_ChainedRemodel 內所有水泥護欄／封鎖路障，確保 100% 掛載 7.0m 零摩擦 AntiJumpWall（絕無漏網之魚）。
+        /// </summary>
+        private static void EnsureAllBarriersHaveAntiJumpWalls(GameObject remodelRoot, PlacementStats stats)
+        {
+            if (remodelRoot == null) return;
+
+            Transform[] allTransforms = remodelRoot.GetComponentsInChildren<Transform>(true);
+            for (int i = 0; i < allTransforms.Length; i++)
+            {
+                Transform tr = allTransforms[i];
+                if (tr == null) continue;
+                if (tr.parent == null || tr.parent.name != "Props") continue;
+
+                string n = tr.name;
+                bool isBlockingBarrier =
+                    n.StartsWith("ChokeBarricade_", StringComparison.Ordinal) ||
+                    n.IndexOf("Concrete", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    n.IndexOf("Barrier", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    n.IndexOf("Barricade", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    n.IndexOf("Guardrail", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                if (!isBlockingBarrier) continue;
+
+                if (AttachAntiJumpInvisibleWall(tr.gameObject, stats, AntiJumpWallHeight, ignoreTakeoffRadius: true))
+                {
+                    if (stats != null) stats.BackfilledAntiJumpWallCount++;
+                }
+            }
         }
 
         /// <summary>
@@ -3700,18 +3904,26 @@ namespace OnlyUp.EditorTools
             Vector3 rightDir,
             float channelCenterX,
             float channelWidth,
-            float halfW,
+            float actualLeftX,
+            float actualRightX,
             float alongZ,
             int lineIdx,
             int difficulty,
             bool isRollingLogSlope,
             System.Random rng,
             PlacementStats stats,
-            out bool laserPlaced)
+            out bool laserPlaced,
+            out float trapLeftX,
+            out float trapRightX)
         {
             laserPlaced = false;
+            trapLeftX = channelCenterX - channelWidth * 0.5f;
+            trapRightX = channelCenterX + channelWidth * 0.5f;
+
             Quaternion rot = Quaternion.LookRotation(FlattenDirection(travelForward), Vector3.up);
-            bool laserFitsInsidePlatform = (Mathf.Abs(channelCenterX) + TargetLaserPillarHalfX + 0.08f) <= halfW;
+            bool laserFitsInsidePlatform =
+                (channelCenterX - TargetLaserPillarHalfX) >= (actualLeftX - 0.05f) &&
+                (channelCenterX + TargetLaserPillarHalfX) <= (actualRightX + 0.05f);
             bool preferLaser = !isRollingLogSlope && laserFitsInsidePlatform && assets.LaserTimed != null &&
                                ((lineIdx % 2 == 0) || (difficulty == 2 && rng != null && rng.Next(100) < 50));
 
@@ -3729,6 +3941,12 @@ namespace OnlyUp.EditorTools
                     expectedSurfaceRoot: expectedSurfaceRoot, allowNudge: false);
                 laserPlaced = (spawned != null);
 
+                if (laserPlaced)
+                {
+                    trapLeftX = channelCenterX - TargetLaserPillarHalfX;
+                    trapRightX = channelCenterX + TargetLaserPillarHalfX;
+                }
+
                 // 中高難度在雷射通道前後偏移一點再加 1 個地雷增加跳躍節奏
                 if (laserPlaced && difficulty >= 1)
                 {
@@ -3741,31 +3959,45 @@ namespace OnlyUp.EditorTools
 
             if (!laserPlaced)
             {
-                // 成排橫向尖刺封滿 2.6m~3.4m 強制通道（兩塊 1.5m 釘板間距 1.64m，既過最小間距又不留走路縫隙，強迫抓時機起跳）
-                float halfPair = Mathf.Clamp(channelWidth * 0.27f, 0.80f, 0.92f);
-                GameObject spikeL = assets.FloorSpikeA ?? PickSpikePrefab(assets, rng, preferFloor: true);
-                GameObject spikeR = assets.FloorSpikeB ?? assets.FloorSpikeA ?? PickSpikePrefab(assets, rng, preferFloor: true);
+                // 橫向拉滿強制通道寬度的尖刺（只拉寬 X 軸不增加高度與前後縱深，確保無側邊縫隙且可輕鬆正面起跳跨越）
+                GameObject spikePrefab = (lineIdx % 2 == 0)
+                    ? (assets.FloorSpikeA ?? PickSpikePrefab(assets, rng, preferFloor: true))
+                    : (assets.FloorSpikeB ?? assets.FloorSpikeA ?? PickSpikePrefab(assets, rng, preferFloor: true));
 
-                GameObject leftObj = SpawnRealTrap(
-                    spikeL, "FloorSpike", bucket,
-                    getSurfacePoint(channelCenterX - halfPair, alongZ), rot, stats, expectedSurfaceRoot: expectedSurfaceRoot);
-                GameObject rightObj = SpawnRealTrap(
-                    spikeR, "FloorSpike", bucket,
-                    getSurfacePoint(channelCenterX + halfPair, alongZ), rot, stats, expectedSurfaceRoot: expectedSurfaceRoot);
+                float desiredSpan = Mathf.Clamp(channelWidth, 1.8f, 3.6f);
+                float widthScaleX = Mathf.Clamp(desiredSpan / 1.50f, 1.0f, 2.40f);
+                GameObject wideSpike = SpawnRealTrap(
+                    spikePrefab, "FloorSpike", bucket,
+                    getSurfacePoint(channelCenterX, alongZ), rot, stats,
+                    expectedSurfaceRoot: expectedSurfaceRoot, allowNudge: false, horizontalWidthScale: widthScaleX);
 
-                // 若雙排尖刺任一側因空間或網格不平被剔除，補一顆地雷守住通道中央
-                if (leftObj == null || rightObj == null)
+                if (wideSpike != null)
                 {
-                    SpawnRealTrap(
-                        PickMinePrefab(assets, difficulty, rng), "Landmine", bucket,
-                        getSurfacePoint(channelCenterX, alongZ), rot, stats, expectedSurfaceRoot: expectedSurfaceRoot);
+                    float actualHalf = (1.50f * widthScaleX) * 0.5f;
+                    trapLeftX = channelCenterX - actualHalf;
+                    trapRightX = channelCenterX + actualHalf;
+                    stats.FullWidthSpikeRowCount++;
+
+                    if (difficulty >= 1)
+                    {
+                        float mineSide = (lineIdx % 2 == 0) ? -0.55f : 0.55f;
+                        SpawnRealTrap(
+                            PickMinePrefab(assets, difficulty, rng), "Landmine", bucket,
+                            getSurfacePoint(channelCenterX + mineSide, alongZ + 1.85f), rot, stats, expectedSurfaceRoot: expectedSurfaceRoot);
+                    }
                 }
-                else if (difficulty >= 1)
+                else
                 {
-                    float mineSide = (lineIdx % 2 == 0) ? -0.55f : 0.55f;
-                    SpawnRealTrap(
+                    // 若單片拉寬尖刺因屋頂高低差被剔除，退回地雷守住通道並將左右護欄貼緊地雷邊緣（±0.95m）
+                    GameObject mine = SpawnRealTrap(
                         PickMinePrefab(assets, difficulty, rng), "Landmine", bucket,
-                        getSurfacePoint(channelCenterX + mineSide, alongZ + 1.70f), rot, stats, expectedSurfaceRoot: expectedSurfaceRoot);
+                        getSurfacePoint(channelCenterX, alongZ), rot, stats,
+                        expectedSurfaceRoot: expectedSurfaceRoot, allowNudge: false);
+                    if (mine != null)
+                    {
+                        trapLeftX = channelCenterX - 0.95f;
+                        trapRightX = channelCenterX + 0.95f;
+                    }
                 }
             }
         }
@@ -3905,10 +4137,8 @@ namespace OnlyUp.EditorTools
 
             EnsureCollidersAndDefaultLayer(go);
             RegisterPlacedOverlapBounds(go, usePivotAsBase: false, isBarrier: true);
-            if (useConcreteBarrier)
-            {
-                AttachAntiJumpInvisibleWall(go, stats);
-            }
+            // 所有封鎖用護欄（無論水泥護欄或備援路障）一律強制掛載 7.0m 零摩擦 AntiJumpWall，確保無法翻越
+            AttachAntiJumpInvisibleWall(go, stats, AntiJumpWallHeight, ignoreTakeoffRadius: true);
             stats.ConcreteBarrierCount++;
             stats.ChokeBarricadeCount++;
             bucket.PropCount++;
@@ -4044,6 +4274,161 @@ namespace OnlyUp.EditorTools
             TrySpawnSneakyMine(assets, bucket, cornerPos, prev.Forward, SneakySpotKind.CornerEdge, difficulty, rng, stats);
         }
 
+        /// <summary>
+        /// 窄／中寬度平台防繞路尖刺封路：
+        /// 將尖刺等比拉寬（僅縮放局部 X 軸寬度，嚴格保持 Y 高度與 Z 縱深 1.0 倍不變）或並排覆蓋平台寬度的 90%~100%，
+        /// 讓玩家無法從左右側邊繞過，必須正面起跳跨越。
+        /// </summary>
+        private static bool SpawnFullWidthSpikeRow(
+            ScannedAssets assets,
+            ChunkBucket bucket,
+            Vector3 centerPos,
+            Vector3 forward,
+            Vector3 rightDir,
+            float platformWidth,
+            bool useAltVariant,
+            System.Random rng,
+            PlacementStats stats,
+            Transform expectedSurfaceRoot = null)
+        {
+            float targetSpan = Mathf.Clamp(platformWidth * FullWidthSpikeCoverageRatio, 1.55f, 5.20f);
+            Quaternion rot = Quaternion.LookRotation(FlattenDirection(forward), Vector3.up);
+            GameObject primaryPrefab = useAltVariant
+                ? (assets.FloorSpikeB ?? assets.FloorSpikeA ?? PickSpikePrefab(assets, rng, preferFloor: true))
+                : (assets.FloorSpikeA ?? PickSpikePrefab(assets, rng, preferFloor: true));
+            GameObject secondaryPrefab = useAltVariant
+                ? (assets.FloorSpikeA ?? primaryPrefab)
+                : (assets.FloorSpikeB ?? primaryPrefab);
+
+            bool anyPlaced = false;
+            if (targetSpan <= 3.55f)
+            {
+                // 單片尖刺橫向拉寬至覆蓋 95%~100% 平台寬度（不拉長 Z、不拉高 Y）
+                float scaleX = Mathf.Clamp(targetSpan / 1.50f, 1.0f, 2.38f);
+                GameObject spawned = SpawnRealTrap(
+                    primaryPrefab, "FloorSpike", bucket, centerPos, rot, stats,
+                    expectedSurfaceRoot: expectedSurfaceRoot, allowNudge: false, horizontalWidthScale: scaleX);
+                anyPlaced = (spawned != null);
+            }
+            else
+            {
+                // 中寬度平台（3.6m~5.2m，如 5m 斜坡／中型屋頂）：左右並排 2 片微拉寬尖刺，中央零縫隙覆蓋 96%~100% 寬度
+                float halfPieceW = (targetSpan * 0.51f);
+                float scaleX = Mathf.Clamp(halfPieceW / 1.50f, 1.0f, 1.85f);
+                float offset = targetSpan * 0.25f;
+
+                GameObject leftObj = SpawnRealTrap(
+                    primaryPrefab, "FloorSpike", bucket, centerPos - rightDir * offset, rot, stats,
+                    expectedSurfaceRoot: expectedSurfaceRoot, allowNudge: false, horizontalWidthScale: scaleX, allowAdjacentFlushTrap: true);
+                GameObject rightObj = SpawnRealTrap(
+                    secondaryPrefab, "FloorSpike", bucket, centerPos + rightDir * offset, rot, stats,
+                    expectedSurfaceRoot: expectedSurfaceRoot, allowNudge: false, horizontalWidthScale: scaleX, allowAdjacentFlushTrap: true);
+                anyPlaced = (leftObj != null || rightObj != null);
+            }
+
+            if (anyPlaced && stats != null)
+            {
+                stats.FullWidthSpikeRowCount++;
+            }
+            return anyPlaced;
+        }
+
+        /// <summary>
+        /// 寬平台「前左、後右」Zig-Zag 交錯防繞路封路：
+        /// 前排封鎖左半側至中央越界（-halfW ~ +0.35m）、後排（前移 +2.5m）封鎖中央越界至右半側（-0.35m ~ +halfW），
+        /// 兩排皆維持單顆地雷／單排尖刺的前後縱深與跳躍高度（可輕鬆跳過），但徹底消除任何直線無腦繞過路徑。
+        /// </summary>
+        private static void SpawnZigZagAntiBypassRow(
+            ScannedAssets assets,
+            ChunkBucket bucket,
+            Transform expectedSurfaceRoot,
+            Func<float, float, Vector3> getSurfacePoint,
+            Vector3 travelForward,
+            float platformWidth,
+            float centerAlongZ,
+            int difficulty,
+            System.Random rng,
+            PlacementStats stats)
+        {
+            if (platformWidth < 3.6f) return;
+
+            float halfW = platformWidth * 0.5f;
+            float sideSign = (rng != null && rng.Next(2) == 0) ? 1f : -1f;
+            float frontZ = centerAlongZ - 1.30f;
+            float backZ  = centerAlongZ + 1.30f;
+            Quaternion rot = Quaternion.LookRotation(FlattenDirection(travelForward), Vector3.up);
+
+            // 每半側寬度（含跨過中線 0.35m 重疊，確保中線無直線走私通道）
+            float halfBandWidth = Mathf.Clamp(halfW + 0.35f, 2.0f, 5.8f);
+            float leftBandCenter  = (-halfW + 0.35f) * 0.5f;
+            float rightBandCenter = ( halfW - 0.35f) * 0.5f;
+
+            float frontCenter = sideSign > 0f ? leftBandCenter : rightBandCenter;
+            float backCenter  = sideSign > 0f ? rightBandCenter : leftBandCenter;
+
+            bool placedFront = PlaceZigZagHalfBand(
+                assets, bucket, expectedSurfaceRoot, getSurfacePoint,
+                travelForward, rot, frontCenter, halfBandWidth, frontZ,
+                isLeftBand: sideSign > 0f, useSpike: true, difficulty, rng, stats);
+
+            bool placedBack = PlaceZigZagHalfBand(
+                assets, bucket, expectedSurfaceRoot, getSurfacePoint,
+                travelForward, rot, backCenter, halfBandWidth, backZ,
+                isLeftBand: sideSign <= 0f, useSpike: false, difficulty, rng, stats);
+
+            if ((placedFront || placedBack) && stats != null)
+            {
+                stats.ZigZagAntiBypassRowCount++;
+            }
+        }
+
+        private static bool PlaceZigZagHalfBand(
+            ScannedAssets assets,
+            ChunkBucket bucket,
+            Transform expectedSurfaceRoot,
+            Func<float, float, Vector3> getSurfacePoint,
+            Vector3 travelForward,
+            Quaternion rot,
+            float bandCenterX,
+            float bandWidth,
+            float alongZ,
+            bool isLeftBand,
+            bool useSpike,
+            int difficulty,
+            System.Random rng,
+            PlacementStats stats)
+        {
+            bool anyPlaced = false;
+            if (useSpike && bandWidth <= 3.6f)
+            {
+                float scaleX = Mathf.Clamp((bandWidth * 0.96f) / 1.50f, 1.0f, 2.35f);
+                GameObject sp = SpawnRealTrap(
+                    assets.FloorSpikeA ?? PickSpikePrefab(assets, rng, preferFloor: true),
+                    "FloorSpike", bucket, getSurfacePoint(bandCenterX, alongZ), rot, stats,
+                    expectedSurfaceRoot: expectedSurfaceRoot, allowNudge: false, horizontalWidthScale: scaleX);
+                anyPlaced = (sp != null);
+            }
+
+            if (!anyPlaced)
+            {
+                // 以不增加縱深／高度的寬扁地雷（2.1m x 0.38m）並排封滿此半側，每顆間距 1.95m 無縫隙
+                int count = Mathf.Clamp(Mathf.CeilToInt(bandWidth / 1.95f), 1, 3);
+                float spacing = count > 1 ? Mathf.Min(2.05f, (bandWidth - 0.6f) / (count - 1)) : 0f;
+                float startX = bandCenterX - (count - 1) * 0.5f * spacing;
+                for (int i = 0; i < count; i++)
+                {
+                    float x = startX + i * spacing;
+                    GameObject mine = SpawnRealTrap(
+                        PickMinePrefab(assets, difficulty, rng), "Landmine", bucket,
+                        getSurfacePoint(x, alongZ), rot, stats,
+                        expectedSurfaceRoot: expectedSurfaceRoot, allowNudge: false, allowAdjacentFlushTrap: true);
+                    if (mine != null) anyPlaced = true;
+                }
+            }
+
+            return anyPlaced;
+        }
+
         private static GameObject SpawnRealTrap(
             GameObject trapPrefab,
             string trapCategory,
@@ -4053,12 +4438,17 @@ namespace OnlyUp.EditorTools
             PlacementStats stats,
             string customNamePrefix = null,
             Transform expectedSurfaceRoot = null,
-            bool allowNudge = true)
+            bool allowNudge = true,
+            float horizontalWidthScale = 1.0f,
+            bool allowAdjacentFlushTrap = false)
         {
             if (trapPrefab == null) return null;
 
             // 防呆 1：不可落入起點、存檔點（半徑 >= 3m）或完結平台絕對安全區
             if (IsInSafeNoTrapZone(worldPos)) return null;
+
+            // 生成前先同步最新平台 Collider，確保剛放倒／剛定位的平台與斜坡能立即被 Raycast 命中
+            Physics.SyncTransforms();
 
             GameObject trapGo = (GameObject)PrefabUtility.InstantiatePrefab(trapPrefab, bucket.TrapsParent);
             if (!string.IsNullOrEmpty(customNamePrefix))
@@ -4066,24 +4456,38 @@ namespace OnlyUp.EditorTools
                 trapGo.name = customNamePrefix;
             }
 
+            // 窄／中寬度平台尖刺防繞路：只拉寬局部 X 軸寬度，嚴格保持 Y（高度）與 Z（跳躍前後縱深）= 1.0 不變
+            if (trapCategory == "FloorSpike" && horizontalWidthScale > 1.01f)
+            {
+                Vector3 ls = trapGo.transform.localScale;
+                trapGo.transform.localScale = new Vector3(ls.x * horizontalWidthScale, ls.y, ls.z);
+            }
+
             Vector3 desiredFwd = FlattenDirection(worldRot * Vector3.forward);
 
-            // Landmine（刻意埋地）與 FloorSpike（釘板向下縮回）的 Root Pivot 即為地面基準；
-            // 其餘陷阱（RollingLogSpawner / Laser / CrossWood / WoodSpikeBarrier）以實際底部包圍盒貼合表面
-            bool usePivotAsBase = trapCategory == "Landmine" || trapCategory == "SneakyMine" || trapCategory == "FloorSpike";
+            bool isRollingSpawner = trapCategory == "RollingLogSpawner";
+            // Landmine（刻意埋地）、FloorSpike（釘板向下縮回）與 RollingLogSpawner（精準定位於表面上方半徑+0.15m）以 Pivot 為基準；
+            // 其餘陷阱（Laser / CrossWood / WoodSpikeBarrier）以實際底部包圍盒貼合表面
+            bool usePivotAsBase = trapCategory == "Landmine" || trapCategory == "SneakyMine" || trapCategory == "FloorSpike" || isRollingSpawner;
             bool isLaser = trapCategory.StartsWith("Laser_", StringComparison.Ordinal);
             GetTrapBaseHalfExtents(trapGo, trapCategory, out float baseHalfX, out float baseHalfZ);
+            if (trapCategory == "FloorSpike" && horizontalWidthScale > 1.01f)
+            {
+                // 五點貼地檢查半寬微縮至 88%，確保覆蓋平台寬度 95%~100% 時角落點仍在實體平頂內
+                baseHalfX = Mathf.Clamp(baseHalfX * horizontalWidthScale * 0.88f, 0.72f, 1.85f);
+            }
 
             // 執行「平頂白名單 + 五點貼地檢查（<=0.25m）+ 防穿模空間淨空檢查（穿模時沿切線微調最多 3 次，不行直接刪除）」
             float maxVerticalSnap = expectedSurfaceRoot != null ? 3.5f : 2.2f;
             PlacementAttemptResult res = SnapAndEnsureAreaClear(
                 trapGo, worldPos, desiredFwd,
-                usePivotAsBase: usePivotAsBase, sinkOffset: 0.02f,
-                requireFivePointCheck: true, baseHalfX: baseHalfX, baseHalfZ: baseHalfZ,
+                usePivotAsBase: usePivotAsBase, sinkOffset: isRollingSpawner ? 0.0f : 0.02f,
+                requireFivePointCheck: !isRollingSpawner, baseHalfX: baseHalfX, baseHalfZ: baseHalfZ,
                 requireTrapWhitelist: true, requiredSurfaceRoot: expectedSurfaceRoot,
                 isBarrier: false, checkPlacedBounds: true, checkSafeZone: true,
                 maxVerticalSnap: maxVerticalSnap, stats: stats,
-                allowNudge: allowNudge);
+                allowNudge: allowNudge,
+                allowAdjacentFlushTrap: allowAdjacentFlushTrap);
 
             if (res == PlacementAttemptResult.FailedGrounding || res == PlacementAttemptResult.FailedClipping)
             {
@@ -4102,6 +4506,15 @@ namespace OnlyUp.EditorTools
                     }
                 }
                 return null;
+            }
+
+            // RollingLogSpawner 貼齊斜坡表面後，精準抬升「滾木半徑 0.40m + 0.15m」並對齊下坡滾動方向，避免埋進斜坡或高懸空中
+            if (isRollingSpawner)
+            {
+                Vector3 surfNormal = trapGo.transform.up.normalized;
+                trapGo.transform.position += surfNormal * 0.55f;
+                trapGo.transform.rotation = Quaternion.LookRotation(desiredFwd, Vector3.up);
+                Physics.SyncTransforms();
             }
 
             Vector3 finalPos = trapGo.transform.position;
@@ -4271,7 +4684,8 @@ namespace OnlyUp.EditorTools
 
             EnsureCollidersAndDefaultLayer(go);
             RegisterPlacedOverlapBounds(go, usePivotAsBase: false, isBarrier: true);
-            // 單獨擺放的水泥護欄不掛載 AntiJumpWall（可讓玩家依情境跳越或繞開，消除卡空氣感）
+            // 所有導引與封路水泥護欄一律強制掛載 7.0m 零摩擦 AntiJumpWall，杜絕直接跳越繞過
+            AttachAntiJumpInvisibleWall(go, stats, AntiJumpWallHeight, ignoreTakeoffRadius: true);
 
             stats.ConcreteBarrierCount++;
             bucket.PropCount++;
@@ -4909,6 +5323,75 @@ namespace OnlyUp.EditorTools
                 }
             }
             return false;
+        }
+
+        private static void AttachSmoothToppledFacadeBoxCollider(GameObject buildingRoot, Vector3 climbDirXZ, float slopeAngleDeg)
+        {
+            if (buildingRoot == null) return;
+            Transform existing = buildingRoot.transform.Find("ToppledFacade_WalkableDeck");
+            if (existing != null) UnityEngine.Object.DestroyImmediate(existing.gameObject);
+
+            Bounds wb = ComputeWorldBounds(buildingRoot);
+            Vector3 fwd = new Vector3(climbDirXZ.x, 0f, climbDirXZ.z).normalized;
+            if (fwd.sqrMagnitude < 0.01f) fwd = Vector3.forward;
+            Quaternion slopeWorldRot = Quaternion.LookRotation(fwd, Vector3.up) * Quaternion.Euler(-slopeAngleDeg, 0f, 0f);
+            Vector3 slopeUp = slopeWorldRot * Vector3.up;
+            Vector3 slopeRight = slopeWorldRot * Vector3.right;
+            Vector3 slopeFwd = slopeWorldRot * Vector3.forward;
+
+            // 計算建築在斜面座標系中的投影範圍，讓平滑透明 BoxCollider 緊貼最外層上側面
+            Renderer[] rends = buildingRoot.GetComponentsInChildren<Renderer>(false);
+            float minR = float.PositiveInfinity, maxR = float.NegativeInfinity;
+            float minF = float.PositiveInfinity, maxF = float.NegativeInfinity;
+            float maxU = float.NegativeInfinity;
+            bool hasAny = false;
+            Vector3 pivot = wb.center;
+
+            for (int i = 0; i < rends.Length; i++)
+            {
+                if (rends[i] == null) continue;
+                Bounds rb = rends[i].bounds;
+                Vector3 c = rb.center - pivot;
+                Vector3 e = rb.extents;
+                for (int sx = -1; sx <= 1; sx += 2)
+                for (int sy = -1; sy <= 1; sy += 2)
+                for (int sz = -1; sz <= 1; sz += 2)
+                {
+                    Vector3 p = c + new Vector3(e.x * sx, e.y * sy, e.z * sz);
+                    float pr = Vector3.Dot(p, slopeRight);
+                    float pf = Vector3.Dot(p, slopeFwd);
+                    float pu = Vector3.Dot(p, slopeUp);
+                    if (pr < minR) minR = pr;
+                    if (pr > maxR) maxR = pr;
+                    if (pf < minF) minF = pf;
+                    if (pf > maxF) maxF = pf;
+                    if (pu > maxU) maxU = pu;
+                    hasAny = true;
+                }
+            }
+
+            if (!hasAny) return;
+            float deckWidth = Mathf.Max(2.2f, (maxR - minR) * 0.94f);
+            float deckLen = Mathf.Max(4.0f, (maxF - minF) * 0.97f);
+            float deckThick = 0.34f;
+
+            Vector3 deckCenterWorld = pivot
+                + slopeRight * ((minR + maxR) * 0.5f)
+                + slopeFwd * ((minF + maxF) * 0.5f)
+                + slopeUp * (maxU - deckThick * 0.5f + 0.03f);
+
+            GameObject deck = new GameObject("ToppledFacade_WalkableDeck");
+            deck.transform.SetParent(buildingRoot.transform, true);
+            deck.transform.SetPositionAndRotation(deckCenterWorld, slopeWorldRot);
+            deck.layer = 0;
+
+            BoxCollider col = deck.AddComponent<BoxCollider>();
+            Vector3 ls = deck.transform.lossyScale;
+            col.size = new Vector3(
+                deckWidth / Mathf.Max(0.01f, Mathf.Abs(ls.x)),
+                deckThick / Mathf.Max(0.01f, Mathf.Abs(ls.y)),
+                deckLen / Mathf.Max(0.01f, Mathf.Abs(ls.z)));
+            col.isTrigger = false;
         }
 
         private static float RandomSignedRange(System.Random rng, float minAbs, float maxAbs)

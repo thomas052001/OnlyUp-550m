@@ -40,10 +40,24 @@ namespace OnlyUp
         private float _peakAltitude;
         private float _elapsedTime;
         private bool _hasFinished;
+        private bool _timerPaused;
+        private bool _hudHiddenByFlow;
         private int _lastReportedCheckpointOrder = int.MinValue;
         private int _reachedCheckpoints;
         private float _toastTimer;
         private bool _wasWaitingForRespawn;
+
+        public bool TimerPaused
+        {
+            get => _timerPaused;
+            set => _timerPaused = value;
+        }
+
+        public float ElapsedTime => _elapsedTime;
+        public float PeakAltitude => _peakAltitude;
+        public float CurrentAltitude => playerTarget != null ? Mathf.Max(0f, playerTarget.position.y) : (checkpointSystem != null ? checkpointSystem.CurrentAltitude : 0f);
+        public int ReachedCheckpoints => respawnHandler != null ? Mathf.Max(0, respawnHandler.HighestCheckpointOrder) : _reachedCheckpoints;
+        public int TotalCheckpoints => Mathf.Max(totalCheckpoints, ReachedCheckpoints);
 
         private const string DefaultControlsHint = "WASD 移動  |  Shift 衝刺  |  Space 跳躍  |  R 鍵：回到存檔點";
         private const string KillZoneRespawnHint = "已掉落！請按 R 鍵回到最新存檔點";
@@ -53,13 +67,24 @@ namespace OnlyUp
             ResolvePlayerReferences();
             DiscoverAndSubscribeCourseZones();
 
-            if (hudCanvas == null || altitudeText == null || checkpointText == null)
+            if (hudCanvas == null ||
+                altitudeText == null ||
+                subStatsText == null ||
+                progressBarFill == null ||
+                checkpointText == null ||
+                controlsHintText == null ||
+                toastPanel == null ||
+                toastText == null)
             {
-                BuildOrReuseHudCanvas(this);
+                BuildOrReuseHudCanvas(this, null);
             }
-            else
+
+            EnsureHudCanvasVisibleAndConfigured();
+            ApplyRuntimeChineseFontIfNeeded();
+
+            if (_hudHiddenByFlow && hudCanvas != null)
             {
-                ApplyRuntimeChineseFontIfNeeded();
+                hudCanvas.gameObject.SetActive(false);
             }
 
             if (toastPanel != null)
@@ -73,6 +98,9 @@ namespace OnlyUp
             }
 
             RefreshHudDisplay(force: true);
+            Canvas.ForceUpdateCanvases();
+
+            Debug.Log($"[OnlyUpHUD] UI 已啟動：目標='{(playerTarget != null ? playerTarget.name : "未找到")}'，高度目標={summitHeight:F0}m，存檔點總數={totalCheckpoints}。", this);
         }
 
         private void OnDestroy()
@@ -86,6 +114,7 @@ namespace OnlyUp
             {
                 respawnHandler.onEnterKillZone.RemoveListener(HandleEnteredKillZone);
                 respawnHandler.onRespawn.RemoveListener(HandleRespawned);
+                respawnHandler.onCheckpointActivated.RemoveListener(HandleCheckpointZoneActivated);
             }
 
             for (int i = 0; i < _registeredCheckpoints.Count; i++)
@@ -112,7 +141,7 @@ namespace OnlyUp
                 ResolvePlayerReferences();
             }
 
-            if (!_hasFinished)
+            if (!_hasFinished && !_timerPaused)
             {
                 _elapsedTime += Time.deltaTime;
             }
@@ -205,11 +234,19 @@ namespace OnlyUp
             {
                 respawnHandler.onEnterKillZone.RemoveListener(HandleEnteredKillZone);
                 respawnHandler.onRespawn.RemoveListener(HandleRespawned);
+                respawnHandler.onCheckpointActivated.RemoveListener(HandleCheckpointZoneActivated);
                 respawnHandler.onEnterKillZone.AddListener(HandleEnteredKillZone);
                 respawnHandler.onRespawn.AddListener(HandleRespawned);
+                respawnHandler.onCheckpointActivated.AddListener(HandleCheckpointZoneActivated);
+
+                // 若場景存在新版 PlayerRespawnHandler，清除指向已停用舊角色的殘留 checkpointSystem 參照
+                if (checkpointSystem != null && !checkpointSystem.gameObject.activeInHierarchy)
+                {
+                    checkpointSystem = null;
+                }
             }
 
-            if (checkpointSystem == null && playerTarget != null)
+            if (checkpointSystem == null && respawnHandler == null && playerTarget != null)
             {
                 checkpointSystem = playerTarget.GetComponent<PlayerCheckpointSystem>();
             }
@@ -258,16 +295,82 @@ namespace OnlyUp
             }
         }
 
-        private void HandleCheckpointActivated()
+        public void SetHudVisible(bool visible)
         {
-            int order = respawnHandler != null && respawnHandler.HighestCheckpointOrder > 0
-                ? respawnHandler.HighestCheckpointOrder
-                : _reachedCheckpoints + 1;
+            _hudHiddenByFlow = !visible;
+            if (hudCanvas != null)
+            {
+                hudCanvas.gameObject.SetActive(visible);
+            }
+            if (!visible && toastPanel != null)
+            {
+                toastPanel.SetActive(false);
+                _toastTimer = 0f;
+            }
+        }
+
+        public void ResetRunStats()
+        {
+            _elapsedTime = 0f;
+            _peakAltitude = 0f;
+            _hasFinished = false;
+            _lastReportedCheckpointOrder = int.MinValue;
+            _reachedCheckpoints = 0;
+            _wasWaitingForRespawn = false;
+            _toastTimer = 0f;
+            if (toastText != null) toastText.text = string.Empty;
+            if (toastPanel != null) toastPanel.SetActive(false);
+            UpdateControlsHintStyle(false);
+            RefreshHudDisplay(force: true);
+        }
+
+        public void MarkFinishedFromFlow()
+        {
+            _hasFinished = true;
+            _timerPaused = true;
+        }
+
+        public void SyncCheckpointFromDebugTeleport(CheckpointZone zone, string toastMessage = null)
+        {
+            int order = zone != null ? Mathf.Max(0, zone.CheckpointOrder) : 0;
+            _lastReportedCheckpointOrder = order > 0 ? order : int.MinValue;
+            _reachedCheckpoints = order;
+            _wasWaitingForRespawn = false;
+            UpdateControlsHintStyle(false);
+
+            if (!string.IsNullOrEmpty(toastMessage))
+            {
+                ShowToast(toastMessage, new Color(0.45f, 0.92f, 1f), 3.0f);
+            }
+
+            RefreshHudDisplay(force: true);
+        }
+
+        private void HandleCheckpointZoneActivated(CheckpointZone zone)
+        {
+            int order = zone != null && zone.CheckpointOrder > 0
+                ? zone.CheckpointOrder
+                : (respawnHandler != null && respawnHandler.HighestCheckpointOrder > 0
+                    ? respawnHandler.HighestCheckpointOrder
+                    : _reachedCheckpoints + 1);
+
+            if (order == _lastReportedCheckpointOrder)
+            {
+                RefreshHudDisplay(force: true);
+                return;
+            }
 
             _lastReportedCheckpointOrder = order;
-            _reachedCheckpoints = Mathf.Max(_reachedCheckpoints, order);
+            _reachedCheckpoints = order;
             int denom = Mathf.Max(totalCheckpoints, _reachedCheckpoints);
-            ShowToast($"已抵達存檔點！（存檔點 {_reachedCheckpoints} / {denom}）", new Color(0.35f, 1f, 0.55f), 3.5f);
+            string zoneLabel = zone != null ? $" {zone.name}" : string.Empty;
+            ShowToast($"已抵達存檔點{zoneLabel}！（存檔點 {_reachedCheckpoints} / {denom}）", new Color(0.35f, 1f, 0.55f), 3.5f);
+            RefreshHudDisplay(force: true);
+        }
+
+        private void HandleCheckpointActivated()
+        {
+            HandleCheckpointZoneActivated(respawnHandler != null ? respawnHandler.CurrentCheckpoint : null);
         }
 
         private void HandleFinishReached()
@@ -288,7 +391,11 @@ namespace OnlyUp
         {
             _wasWaitingForRespawn = false;
             UpdateControlsHintStyle(false);
-            ShowToast("已回到存檔點！", new Color(0.85f, 0.95f, 1f), 2.5f);
+            string cpLabel = respawnHandler != null && respawnHandler.CurrentCheckpoint != null
+                ? respawnHandler.CurrentCheckpoint.name
+                : "起點";
+            ShowToast($"已回到存檔點：{cpLabel}", new Color(0.85f, 0.95f, 1f), 2.5f);
+            RefreshHudDisplay(force: true);
         }
 
         private void UpdateControlsHintStyle(bool waitingForRespawn)
@@ -344,8 +451,8 @@ namespace OnlyUp
 
             if (checkpointText != null)
             {
-                int currentCp = respawnHandler != null && respawnHandler.HighestCheckpointOrder > 0
-                    ? respawnHandler.HighestCheckpointOrder
+                int currentCp = respawnHandler != null
+                    ? Mathf.Max(0, respawnHandler.HighestCheckpointOrder)
                     : _reachedCheckpoints;
                 int denom = Mathf.Max(totalCheckpoints, currentCp);
                 checkpointText.text = denom > 0
@@ -354,10 +461,91 @@ namespace OnlyUp
             }
         }
 
+        private void EnsureHudCanvasVisibleAndConfigured()
+        {
+            if (hudCanvas == null) return;
+
+            // ScreenSpaceOverlay 根 Canvas 應位於場景根階層，避免受到父層 Transform 影響
+            if (hudCanvas.transform.parent != null && hudCanvas.transform.parent.GetComponentInParent<Canvas>() == null)
+            {
+                hudCanvas.transform.SetParent(null, false);
+            }
+
+            SetLayerRecursively(hudCanvas.gameObject, ResolveUiLayer());
+
+            if (!hudCanvas.gameObject.activeSelf)
+            {
+                hudCanvas.gameObject.SetActive(true);
+            }
+            hudCanvas.enabled = true;
+            hudCanvas.renderMode = RenderMode.ScreenSpaceOverlay;
+            hudCanvas.targetDisplay = 0;
+            hudCanvas.sortingOrder = 50;
+
+            CanvasScaler scaler = hudCanvas.GetComponent<CanvasScaler>();
+            if (scaler == null)
+            {
+                scaler = hudCanvas.gameObject.AddComponent<CanvasScaler>();
+            }
+            scaler.enabled = true;
+            scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
+            scaler.referenceResolution = new Vector2(1920f, 1080f);
+            scaler.screenMatchMode = CanvasScaler.ScreenMatchMode.MatchWidthOrHeight;
+            scaler.matchWidthOrHeight = 0.5f;
+
+            EnsureGraphicVisible(altitudeText);
+            EnsureGraphicVisible(subStatsText);
+            EnsureGraphicVisible(checkpointText);
+            EnsureGraphicVisible(controlsHintText);
+
+            if (progressBarFill != null)
+            {
+                if (progressBarFill.parent != null && !progressBarFill.parent.gameObject.activeSelf)
+                {
+                    progressBarFill.parent.gameObject.SetActive(true);
+                }
+                if (!progressBarFill.gameObject.activeSelf)
+                {
+                    progressBarFill.gameObject.SetActive(true);
+                }
+            }
+        }
+
+        private static void EnsureGraphicVisible(Graphic graphic)
+        {
+            if (graphic == null) return;
+            if (graphic.transform.parent != null && !graphic.transform.parent.gameObject.activeSelf)
+            {
+                graphic.transform.parent.gameObject.SetActive(true);
+            }
+            if (!graphic.gameObject.activeSelf)
+            {
+                graphic.gameObject.SetActive(true);
+            }
+            graphic.enabled = true;
+        }
+
+        private static int ResolveUiLayer()
+        {
+            int uiLayer = LayerMask.NameToLayer("UI");
+            return uiLayer >= 0 ? uiLayer : 5;
+        }
+
+        private static void SetLayerRecursively(GameObject obj, int layer)
+        {
+            if (obj == null) return;
+            obj.layer = layer;
+            Transform tr = obj.transform;
+            for (int i = 0; i < tr.childCount; i++)
+            {
+                SetLayerRecursively(tr.GetChild(i).gameObject, layer);
+            }
+        }
+
         private void ApplyRuntimeChineseFontIfNeeded()
         {
             Font font = ResolveBestUiFont(24);
-            if (font == null) return;
+            if (font == null || font.material == null) return;
 
             if (altitudeText != null) altitudeText.font = font;
             if (subStatsText != null) subStatsText.font = font;
@@ -367,16 +555,53 @@ namespace OnlyUp
         }
 
         /// <summary>
-        /// 優先載入系統繁體中文字體（微軟正黑體等）確保中文清晰顯示，不支援時自動退回 Unity 內建字體。
+        /// 優先載入系統已安裝的繁體中文字體（先比對 Font.GetOSInstalledFontNames 避免產生空白字體），
+        /// 不支援時自動退回 Unity 內建 LegacyRuntime.ttf。
         /// </summary>
         public static Font ResolveBestUiFont(int baseSize = 24)
         {
             try
             {
-                Font osFont = Font.CreateDynamicFontFromOSFont(
-                    new[] { "Microsoft JhengHei", "Microsoft YaHei", "PingFang TC", "Noto Sans CJK TC", "Arial" },
-                    baseSize);
-                if (osFont != null) return osFont;
+                string[] installed = Font.GetOSInstalledFontNames();
+                if (installed != null && installed.Length > 0)
+                {
+                    string[] preferred =
+                    {
+                        "Microsoft JhengHei",
+                        "Microsoft JhengHei UI",
+                        "Microsoft YaHei",
+                        "Microsoft YaHei UI",
+                        "PMingLiU",
+                        "MingLiU",
+                        "DFKai-SB",
+                        "Noto Sans TC",
+                        "Noto Sans CJK TC",
+                        "PingFang TC",
+                        "Arial"
+                    };
+
+                    var available = new List<string>();
+                    for (int i = 0; i < preferred.Length; i++)
+                    {
+                        for (int j = 0; j < installed.Length; j++)
+                        {
+                            if (string.Equals(installed[j], preferred[i], StringComparison.OrdinalIgnoreCase))
+                            {
+                                available.Add(installed[j]);
+                                break;
+                            }
+                        }
+                    }
+
+                    if (available.Count > 0)
+                    {
+                        Font osFont = Font.CreateDynamicFontFromOSFont(available.ToArray(), baseSize);
+                        if (osFont != null && osFont.material != null)
+                        {
+                            return osFont;
+                        }
+                    }
+                }
             }
             catch
             {
@@ -394,18 +619,33 @@ namespace OnlyUp
         {
             if (hud == null) return null;
 
-            Transform parent = canvasParent != null ? canvasParent : hud.transform;
+            int uiLayer = ResolveUiLayer();
             // 編輯器模式下使用可安全序列化的 Unity 內建字體，進入執行期後 Start() 會自動套用系統繁體中文字體
             Font font = Application.isPlaying
                 ? ResolveBestUiFont(24)
                 : Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
 
             GameObject canvasGo = new GameObject("OnlyUp_HUD_Canvas");
-            canvasGo.transform.SetParent(parent, false);
+            canvasGo.layer = uiLayer;
+            if (canvasParent != null)
+            {
+                canvasGo.transform.SetParent(canvasParent, false);
+            }
+            else if (hud.gameObject.scene.IsValid() && hud.gameObject.scene.isLoaded)
+            {
+                UnityEngine.SceneManagement.SceneManager.MoveGameObjectToScene(canvasGo, hud.gameObject.scene);
+            }
 
             Canvas canvas = canvasGo.AddComponent<Canvas>();
             canvas.renderMode = RenderMode.ScreenSpaceOverlay;
+            canvas.targetDisplay = 0;
             canvas.sortingOrder = 50;
+
+            RectTransform canvasRt = canvasGo.GetComponent<RectTransform>();
+            if (canvasRt != null)
+            {
+                canvasRt.localScale = Vector3.one;
+            }
 
             CanvasScaler scaler = canvasGo.AddComponent<CanvasScaler>();
             scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
@@ -444,6 +684,7 @@ namespace OnlyUp
             barFillRt.offsetMax = Vector2.zero;
             Image barFillImg = barFillGo.AddComponent<Image>();
             barFillImg.color = new Color(0.24f, 0.84f, 1f, 0.95f);
+            barFillImg.raycastTarget = false;
 
             Text subText = CreateText(
                 topLeftPanel.transform, "SubStatsText", font, 17, FontStyle.Normal, new Color(0.84f, 0.90f, 0.96f), TextAnchor.MiddleLeft,
@@ -497,6 +738,7 @@ namespace OnlyUp
             hud.toastPanel = toastBg;
             hud.toastText = toastTxt;
 
+            SetLayerRecursively(canvasGo, uiLayer);
             return canvas;
         }
 
