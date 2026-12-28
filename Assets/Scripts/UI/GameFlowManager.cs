@@ -56,6 +56,15 @@ namespace OnlyUp
         [Tooltip("標題畫面相機距離（公尺）。")]
         [SerializeField] private float titleCameraDistance = 7.4f;
 
+        [Header("通關結算 UI 淡入設定")]
+        [Tooltip("進入 Finished 狀態後，先讓角色獨舞幾秒再顯示右側通關結算卡片（使用 Time.unscaledDeltaTime）。")]
+        [Min(0f)]
+        [SerializeField] private float finishUiDelay = 2.5f;
+
+        [Tooltip("右側通關結算卡片透過 CanvasGroup 從透明淡入到完全顯示的秒數（使用 Time.unscaledDeltaTime）。")]
+        [Min(0f)]
+        [SerializeField] private float finishUiFadeDuration = 0.5f;
+
 #if UNITY_EDITOR
         [Tooltip("僅於 Unity Editor 生效：遊玩中按 F10 可直接測試觸發通關結算 UI。")]
         [SerializeField] private bool enableEditorF10FinishTest = true;
@@ -76,6 +85,7 @@ namespace OnlyUp
         public Button startQuitButton;
 
         public GameObject endScreenPanel;
+        public CanvasGroup endCardCanvasGroup;
         public Text endTimeValueText;
         public Text endBestRecordText;
         public GameObject endNewRecordBadge;
@@ -101,6 +111,8 @@ namespace OnlyUp
 
         private int _fallOrRagdollCount;
         private float _lastFallCountTimestamp = -10f;
+        private bool _isFinishUiRevealPending;
+        private float _finishUiRevealElapsed;
 
         public GameFlowState CurrentState { get; private set; } = GameFlowState.StartScreen;
         public int FallOrRagdollCount => _fallOrRagdollCount;
@@ -113,6 +125,7 @@ namespace OnlyUp
 
         private void OnDestroy()
         {
+            _isFinishUiRevealPending = false;
             if (Instance == this)
             {
                 Instance = null;
@@ -143,6 +156,7 @@ namespace OnlyUp
             EnsureEventSystemCompatible();
             BindUiButtons();
             ApplyChineseFontToFlowCanvas();
+            EnsureEndScreenBackdropTransparent();
 
             if (startInTitleScreen)
             {
@@ -156,6 +170,11 @@ namespace OnlyUp
 
         private void Update()
         {
+            if (_isFinishUiRevealPending)
+            {
+                UpdateFinishUiReveal(Time.unscaledDeltaTime);
+            }
+
 #if UNITY_EDITOR
             if (enableEditorF10FinishTest && CurrentState == GameFlowState.Playing && WasF10PressedThisFrame())
             {
@@ -231,19 +250,17 @@ namespace OnlyUp
             Cursor.visible = true;
 
             PopulateEndSummaryUI();
+            EnsureEndScreenBackdropTransparent();
 
-            if (startEndCanvas != null && !startEndCanvas.gameObject.activeSelf)
-            {
-                startEndCanvas.gameObject.SetActive(true);
-            }
             if (startScreenPanel != null) startScreenPanel.SetActive(false);
-            if (endScreenPanel != null) endScreenPanel.SetActive(true);
+            BeginFinishUiDelayedReveal();
 
-            Debug.Log($"[GameFlowManager] 已進入 Finished 通關結算狀態（耗時：{FormatTime(GetClearTimeSeconds())}，跌落／倒地：{_fallOrRagdollCount} 次）。", this);
+            Debug.Log($"[GameFlowManager] 已進入 Finished 通關結算狀態（耗時：{FormatTime(GetClearTimeSeconds())}，跌落／倒地：{_fallOrRagdollCount} 次，將於 {Mathf.Max(0f, finishUiDelay):0.##}s 後淡入結算卡片）。", this);
         }
 
         private void EnterStartScreen(bool resetPlayerToStart)
         {
+            CancelFinishUiReveal();
             CurrentState = GameFlowState.StartScreen;
 
             if (debugTeleporter != null)
@@ -287,6 +304,7 @@ namespace OnlyUp
 
         private void EnterPlayingState(bool resetRun)
         {
+            CancelFinishUiReveal();
             CurrentState = GameFlowState.Playing;
 
             if (resetRun)
@@ -617,6 +635,157 @@ namespace OnlyUp
             if (btn == null) return;
             btn.onClick.RemoveAllListeners();
             btn.onClick.AddListener(action);
+        }
+
+        private void BeginFinishUiDelayedReveal()
+        {
+            CanvasGroup cg = ResolveEndCardCanvasGroup();
+            float delay = Mathf.Max(0f, finishUiDelay);
+            float fadeDuration = Mathf.Max(0f, finishUiFadeDuration);
+
+            _finishUiRevealElapsed = 0f;
+
+            if (delay <= 0f && fadeDuration <= 0f)
+            {
+                _isFinishUiRevealPending = false;
+                if (startEndCanvas != null && !startEndCanvas.gameObject.activeSelf)
+                {
+                    startEndCanvas.gameObject.SetActive(true);
+                }
+                if (endScreenPanel != null)
+                {
+                    endScreenPanel.SetActive(true);
+                }
+                if (cg != null)
+                {
+                    cg.alpha = 1f;
+                    cg.interactable = true;
+                    cg.blocksRaycasts = true;
+                }
+                return;
+            }
+
+            if (cg != null)
+            {
+                cg.alpha = 0f;
+                cg.interactable = false;
+                cg.blocksRaycasts = false;
+            }
+
+            if (endScreenPanel != null)
+            {
+                endScreenPanel.SetActive(delay <= 0f);
+            }
+
+            if (delay <= 0f && startEndCanvas != null && !startEndCanvas.gameObject.activeSelf)
+            {
+                startEndCanvas.gameObject.SetActive(true);
+            }
+
+            _isFinishUiRevealPending = true;
+        }
+
+        private void UpdateFinishUiReveal(float unscaledDeltaTime)
+        {
+            if (CurrentState != GameFlowState.Finished)
+            {
+                CancelFinishUiReveal();
+                return;
+            }
+
+            _finishUiRevealElapsed += Mathf.Max(0f, unscaledDeltaTime);
+
+            float delay = Mathf.Max(0f, finishUiDelay);
+            if (_finishUiRevealElapsed < delay)
+            {
+                return;
+            }
+
+            if (startEndCanvas != null && !startEndCanvas.gameObject.activeSelf)
+            {
+                startEndCanvas.gameObject.SetActive(true);
+            }
+            if (endScreenPanel != null && !endScreenPanel.activeSelf)
+            {
+                endScreenPanel.SetActive(true);
+            }
+
+            CanvasGroup cg = ResolveEndCardCanvasGroup();
+            float fadeDuration = Mathf.Max(0f, finishUiFadeDuration);
+            float fadeElapsed = _finishUiRevealElapsed - delay;
+
+            if (fadeDuration <= 0.0001f || fadeElapsed >= fadeDuration)
+            {
+                if (cg != null)
+                {
+                    cg.alpha = 1f;
+                    cg.interactable = true;
+                    cg.blocksRaycasts = true;
+                }
+                _isFinishUiRevealPending = false;
+            }
+            else if (cg != null)
+            {
+                float t = Mathf.Clamp01(fadeElapsed / fadeDuration);
+                cg.alpha = t * t * (3f - 2f * t);
+                cg.interactable = false;
+                cg.blocksRaycasts = false;
+            }
+        }
+
+        private void CancelFinishUiReveal()
+        {
+            _isFinishUiRevealPending = false;
+            _finishUiRevealElapsed = 0f;
+
+            CanvasGroup cg = ResolveEndCardCanvasGroup();
+            if (cg != null)
+            {
+                cg.alpha = 0f;
+                cg.interactable = false;
+                cg.blocksRaycasts = false;
+            }
+        }
+
+        private CanvasGroup ResolveEndCardCanvasGroup()
+        {
+            if (endCardCanvasGroup != null)
+            {
+                return endCardCanvasGroup;
+            }
+
+            if (endScreenPanel == null)
+            {
+                return null;
+            }
+
+            Transform cardTransform = endScreenPanel.transform.Find("EndCard");
+            if (cardTransform != null)
+            {
+                endCardCanvasGroup = cardTransform.GetComponent<CanvasGroup>();
+                if (endCardCanvasGroup == null)
+                {
+                    endCardCanvasGroup = cardTransform.gameObject.AddComponent<CanvasGroup>();
+                }
+                return endCardCanvasGroup;
+            }
+
+            endCardCanvasGroup = endScreenPanel.GetComponentInChildren<CanvasGroup>(true)
+                ?? endScreenPanel.GetComponent<CanvasGroup>()
+                ?? endScreenPanel.AddComponent<CanvasGroup>();
+            return endCardCanvasGroup;
+        }
+
+        private void EnsureEndScreenBackdropTransparent()
+        {
+            if (endScreenPanel == null) return;
+            Image backdrop = endScreenPanel.GetComponent<Image>();
+            if (backdrop != null)
+            {
+                backdrop.color = new Color(0f, 0f, 0f, 0f);
+                backdrop.raycastTarget = false;
+                backdrop.enabled = false;
+            }
         }
 
         private void ApplyChineseFontToFlowCanvas()

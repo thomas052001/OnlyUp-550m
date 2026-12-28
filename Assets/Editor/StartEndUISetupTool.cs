@@ -109,6 +109,7 @@ namespace OnlyUp.EditorTools
                 SetObjProp(flowSo, "startQuitButton", uiRefs.StartQuitButton);
 
                 SetObjProp(flowSo, "endScreenPanel", uiRefs.EndPanel);
+                SetObjProp(flowSo, "endCardCanvasGroup", uiRefs.EndCardCanvasGroup);
                 SetObjProp(flowSo, "endTimeValueText", uiRefs.EndTimeValueText);
                 SetObjProp(flowSo, "endBestRecordText", uiRefs.EndBestRecordText);
                 SetObjProp(flowSo, "endNewRecordBadge", uiRefs.EndNewRecordBadge);
@@ -154,6 +155,7 @@ namespace OnlyUp.EditorTools
             public Button StartQuitButton;
 
             public GameObject EndPanel;
+            public CanvasGroup EndCardCanvasGroup;
             public Text EndTimeValueText;
             public Text EndBestRecordText;
             public GameObject EndNewRecordBadge;
@@ -191,8 +193,9 @@ namespace OnlyUp.EditorTools
 
             // 配色延續 OnlyUpHUD 的深海藍黑半透明＋霓虹青／金高對比風格
             Color scrimStart = new Color(0.03f, 0.05f, 0.10f, 0.40f);
-            Color scrimEnd = new Color(0.02f, 0.04f, 0.09f, 0.58f);
+            Color scrimEnd = new Color(0f, 0f, 0f, 0f);
             Color cardBg = new Color(0.05f, 0.08f, 0.14f, 0.84f);
+            Color endCardBg = new Color(0.05f, 0.08f, 0.14f, 0.88f);
             Color statTileBg = new Color(0.09f, 0.14f, 0.22f, 0.88f);
             Color cyanAccent = new Color(0.24f, 0.84f, 1f, 0.95f);
             Color goldAccent = new Color(1f, 0.88f, 0.32f, 1f);
@@ -264,12 +267,31 @@ namespace OnlyUp.EditorTools
                 Vector2.zero, new Vector2(-32f, -8f), addOutline: false);
 
             // =========================================================================
-            // 2. 結束 UI / 通關結算（EndScreen_Panel）
+            // 2. 結束 UI / 通關結算（EndScreen_Panel — 透明無全螢幕遮罩＋右側停靠卡片）
             // =========================================================================
             GameObject endPanel = CreateFullScreenPanel(canvasGo.transform, "EndScreen_Panel", scrimEnd);
+            Image endBackdropImg = endPanel.GetComponent<Image>();
+            if (endBackdropImg != null)
+            {
+                endBackdropImg.raycastTarget = false;
+                endBackdropImg.enabled = false;
+            }
             refs.EndPanel = endPanel;
 
-            GameObject endCard = CreateCard(endPanel.transform, "EndCard", Vector2.zero, new Vector2(860f, 660f), cardBg, new Color(1f, 0.86f, 0.32f, 0.45f));
+            // 停靠於畫面右側（基準 1920x1080，寬度 520，右側邊距 60），把中央與左側完整留給跳舞角色
+            GameObject endCard = CreateCard(endPanel.transform, "EndCard", new Vector2(-60f, 0f), new Vector2(520f, 700f), endCardBg, new Color(1f, 0.86f, 0.32f, 0.50f));
+            RectTransform endCardRt = endCard.GetComponent<RectTransform>();
+            endCardRt.anchorMin = new Vector2(1f, 0.5f);
+            endCardRt.anchorMax = new Vector2(1f, 0.5f);
+            endCardRt.pivot = new Vector2(1f, 0.5f);
+            endCardRt.anchoredPosition = new Vector2(-60f, 0f);
+
+            CanvasGroup endCardCg = endCard.AddComponent<CanvasGroup>();
+            endCardCg.alpha = 1f;
+            endCardCg.interactable = true;
+            endCardCg.blocksRaycasts = true;
+            endCardCg.ignoreParentGroups = false;
+            refs.EndCardCanvasGroup = endCardCg;
 
             // 頂部金色亮條
             CreateSolidRect(endCard.transform, "TopVictoryBar",
@@ -277,80 +299,80 @@ namespace OnlyUp.EditorTools
                 Vector2.zero, new Vector2(0f, 6f), goldAccent);
 
             // 標題：恭喜通關！
-            CreateStyledText(endCard.transform, "VictoryTitleText", editFont, "恭喜通關！", 60, FontStyle.Bold, goldAccent,
+            CreateStyledText(endCard.transform, "VictoryTitleText", editFont, "恭喜通關！", 48, FontStyle.Bold, goldAccent,
                 TextAnchor.MiddleCenter, new Vector2(0f, 1f), new Vector2(1f, 1f), new Vector2(0.5f, 1f),
-                new Vector2(0f, -38f), new Vector2(-48f, 78f), addOutline: true);
+                new Vector2(0f, -28f), new Vector2(-40f, 64f), addOutline: true);
 
             // 新紀錄徽章（刷新 PlayerPrefs 歷史最佳時顯示）
             GameObject newRecordBadge = CreateSolidRect(endCard.transform, "NewRecordBadge",
                 new Vector2(0.5f, 1f), new Vector2(0.5f, 1f), new Vector2(0.5f, 1f),
-                new Vector2(0f, -120f), new Vector2(220f, 36f), new Color(0.86f, 0.56f, 0.06f, 0.95f));
-            CreateStyledText(newRecordBadge.transform, "NewRecordBadgeText", editFont, "★ 新紀錄！ ★", 20, FontStyle.Bold, Color.white,
+                new Vector2(0f, -98f), new Vector2(210f, 34f), new Color(0.86f, 0.56f, 0.06f, 0.95f));
+            CreateStyledText(newRecordBadge.transform, "NewRecordBadgeText", editFont, "★ 新紀錄！ ★", 19, FontStyle.Bold, Color.white,
                 TextAnchor.MiddleCenter, Vector2.zero, Vector2.one, new Vector2(0.5f, 0.5f),
                 Vector2.zero, Vector2.zero, addOutline: false);
             newRecordBadge.SetActive(false);
             refs.EndNewRecordBadge = newRecordBadge;
 
-            // 2x2 結算數據面板
-            // 左上：通關時間 + 歷史最佳比較
-            GameObject timeTile = CreateStatTile(endCard.transform, "StatTile_ClearTime", new Vector2(-190f, -242f), new Vector2(360f, 146f), statTileBg);
-            CreateStyledText(timeTile.transform, "Label", editFont, "通關時間", 20, FontStyle.Bold, new Color(0.68f, 0.86f, 0.96f, 0.95f),
+            // 側邊結算數據面板（上：通關時間全寬；中：最終高度＋存檔點雙欄；下：跌落／倒地次數全寬）
+            // 通關時間 + 歷史最佳比較
+            GameObject timeTile = CreateStatTile(endCard.transform, "StatTile_ClearTime", new Vector2(0f, -206f), new Vector2(464f, 126f), statTileBg);
+            CreateStyledText(timeTile.transform, "Label", editFont, "通關時間", 18, FontStyle.Bold, new Color(0.68f, 0.86f, 0.96f, 0.95f),
                 TextAnchor.MiddleCenter, new Vector2(0f, 1f), new Vector2(1f, 1f), new Vector2(0.5f, 1f),
-                new Vector2(0f, -12f), new Vector2(-24f, 30f), addOutline: false);
-            refs.EndTimeValueText = CreateStyledText(timeTile.transform, "TimeValueText", editFont, "00:00", 42, FontStyle.Bold, Color.white,
+                new Vector2(0f, -10f), new Vector2(-24f, 26f), addOutline: false);
+            refs.EndTimeValueText = CreateStyledText(timeTile.transform, "TimeValueText", editFont, "00:00", 40, FontStyle.Bold, Color.white,
                 TextAnchor.MiddleCenter, new Vector2(0f, 0.5f), new Vector2(1f, 0.5f), new Vector2(0.5f, 0.5f),
-                new Vector2(0f, 4f), new Vector2(-24f, 52f), addOutline: false);
+                new Vector2(0f, 3f), new Vector2(-24f, 48f), addOutline: false);
             refs.EndBestRecordText = CreateStyledText(timeTile.transform, "BestRecordText", editFont, "歷史最佳：--:--", 17, FontStyle.Bold, new Color(0.75f, 0.84f, 0.94f, 1f),
                 TextAnchor.MiddleCenter, new Vector2(0f, 0f), new Vector2(1f, 0f), new Vector2(0.5f, 0f),
-                new Vector2(0f, 12f), new Vector2(-24f, 28f), addOutline: false);
+                new Vector2(0f, 10f), new Vector2(-24f, 26f), addOutline: false);
 
-            // 右上：最終高度
-            GameObject heightTile = CreateStatTile(endCard.transform, "StatTile_FinalHeight", new Vector2(190f, -242f), new Vector2(360f, 146f), statTileBg);
-            CreateStyledText(heightTile.transform, "Label", editFont, "最終高度", 20, FontStyle.Bold, new Color(0.68f, 0.86f, 0.96f, 0.95f),
+            // 最終高度（左欄）
+            GameObject heightTile = CreateStatTile(endCard.transform, "StatTile_FinalHeight", new Vector2(-120f, -340f), new Vector2(224f, 114f), statTileBg);
+            CreateStyledText(heightTile.transform, "Label", editFont, "最終高度", 18, FontStyle.Bold, new Color(0.68f, 0.86f, 0.96f, 0.95f),
                 TextAnchor.MiddleCenter, new Vector2(0f, 1f), new Vector2(1f, 1f), new Vector2(0.5f, 1f),
-                new Vector2(0f, -14f), new Vector2(-24f, 30f), addOutline: false);
-            refs.EndHeightValueText = CreateStyledText(heightTile.transform, "HeightValueText", editFont, $"{Mathf.RoundToInt(summitHeight)}m", 46, FontStyle.Bold, cyanAccent,
+                new Vector2(0f, -12f), new Vector2(-20f, 26f), addOutline: false);
+            refs.EndHeightValueText = CreateStyledText(heightTile.transform, "HeightValueText", editFont, $"{Mathf.RoundToInt(summitHeight)}m", 38, FontStyle.Bold, cyanAccent,
                 TextAnchor.MiddleCenter, new Vector2(0f, 0.5f), new Vector2(1f, 0.5f), new Vector2(0.5f, 0.5f),
-                new Vector2(0f, -12f), new Vector2(-24f, 60f), addOutline: false);
+                new Vector2(0f, -12f), new Vector2(-20f, 52f), addOutline: false);
 
-            // 左下：存檔點
-            GameObject cpTile = CreateStatTile(endCard.transform, "StatTile_Checkpoints", new Vector2(-190f, -408f), new Vector2(360f, 136f), statTileBg);
-            CreateStyledText(cpTile.transform, "Label", editFont, "存檔點", 20, FontStyle.Bold, new Color(0.68f, 0.86f, 0.96f, 0.95f),
+            // 存檔點（右欄）
+            GameObject cpTile = CreateStatTile(endCard.transform, "StatTile_Checkpoints", new Vector2(120f, -340f), new Vector2(224f, 114f), statTileBg);
+            CreateStyledText(cpTile.transform, "Label", editFont, "存檔點", 18, FontStyle.Bold, new Color(0.68f, 0.86f, 0.96f, 0.95f),
                 TextAnchor.MiddleCenter, new Vector2(0f, 1f), new Vector2(1f, 1f), new Vector2(0.5f, 1f),
-                new Vector2(0f, -14f), new Vector2(-24f, 30f), addOutline: false);
-            refs.EndCheckpointValueText = CreateStyledText(cpTile.transform, "CheckpointValueText", editFont, $"0 / {Mathf.Max(1, totalCheckpoints)}", 42, FontStyle.Bold, goldAccent,
+                new Vector2(0f, -12f), new Vector2(-20f, 26f), addOutline: false);
+            refs.EndCheckpointValueText = CreateStyledText(cpTile.transform, "CheckpointValueText", editFont, $"0 / {Mathf.Max(1, totalCheckpoints)}", 38, FontStyle.Bold, goldAccent,
                 TextAnchor.MiddleCenter, new Vector2(0f, 0.5f), new Vector2(1f, 0.5f), new Vector2(0.5f, 0.5f),
-                new Vector2(0f, -12f), new Vector2(-24f, 56f), addOutline: false);
+                new Vector2(0f, -12f), new Vector2(-20f, 52f), addOutline: false);
 
-            // 右下：跌落／倒地次數
-            GameObject fallsTile = CreateStatTile(endCard.transform, "StatTile_Falls", new Vector2(190f, -408f), new Vector2(360f, 136f), statTileBg);
-            CreateStyledText(fallsTile.transform, "Label", editFont, "跌落／倒地次數", 20, FontStyle.Bold, new Color(0.68f, 0.86f, 0.96f, 0.95f),
+            // 跌落／倒地次數（全寬）
+            GameObject fallsTile = CreateStatTile(endCard.transform, "StatTile_Falls", new Vector2(0f, -459f), new Vector2(464f, 96f), statTileBg);
+            CreateStyledText(fallsTile.transform, "Label", editFont, "跌落／倒地次數", 18, FontStyle.Bold, new Color(0.68f, 0.86f, 0.96f, 0.95f),
                 TextAnchor.MiddleCenter, new Vector2(0f, 1f), new Vector2(1f, 1f), new Vector2(0.5f, 1f),
-                new Vector2(0f, -14f), new Vector2(-24f, 30f), addOutline: false);
-            refs.EndFallsValueText = CreateStyledText(fallsTile.transform, "FallsValueText", editFont, "0 次", 42, FontStyle.Bold, new Color(1f, 0.62f, 0.45f, 1f),
+                new Vector2(0f, -10f), new Vector2(-24f, 26f), addOutline: false);
+            refs.EndFallsValueText = CreateStyledText(fallsTile.transform, "FallsValueText", editFont, "0 次", 36, FontStyle.Bold, new Color(1f, 0.62f, 0.45f, 1f),
                 TextAnchor.MiddleCenter, new Vector2(0f, 0.5f), new Vector2(1f, 0.5f), new Vector2(0.5f, 0.5f),
-                new Vector2(0f, -12f), new Vector2(-24f, 56f), addOutline: false);
+                new Vector2(0f, -12f), new Vector2(-24f, 44f), addOutline: false);
 
-            // 結算按鈕列（再玩一次 / 回到標題 / 離開遊戲）
+            // 結算按鈕區（上：再玩一次主按鈕全寬；下：回到標題／離開遊戲雙欄）
             refs.EndReplayButton = CreateActionButton(
                 endCard.transform, "Replay_Button", editFont, "再玩一次", 25,
-                new Vector2(-248f, -552f), new Vector2(236f, 66f),
+                new Vector2(0f, -562f), new Vector2(464f, 62f),
                 normalColor: new Color(0.12f, 0.62f, 0.86f, 0.96f),
                 hoverColor: new Color(0.24f, 0.82f, 1f, 1f),
                 pressedColor: new Color(0.08f, 0.46f, 0.66f, 1f),
                 textColor: Color.white);
 
             refs.EndTitleButton = CreateActionButton(
-                endCard.transform, "ReturnTitle_Button", editFont, "回到標題", 24,
-                new Vector2(0f, -552f), new Vector2(228f, 66f),
+                endCard.transform, "ReturnTitle_Button", editFont, "回到標題", 23,
+                new Vector2(-120f, -636f), new Vector2(224f, 58f),
                 normalColor: new Color(0.16f, 0.24f, 0.36f, 0.95f),
                 hoverColor: new Color(0.24f, 0.36f, 0.54f, 1f),
                 pressedColor: new Color(0.11f, 0.17f, 0.26f, 1f),
                 textColor: Color.white);
 
             refs.EndQuitButton = CreateActionButton(
-                endCard.transform, "EndQuit_Button", editFont, "離開遊戲", 24,
-                new Vector2(248f, -552f), new Vector2(220f, 66f),
+                endCard.transform, "EndQuit_Button", editFont, "離開遊戲", 23,
+                new Vector2(120f, -636f), new Vector2(224f, 58f),
                 normalColor: new Color(0.20f, 0.18f, 0.24f, 0.94f),
                 hoverColor: new Color(0.50f, 0.16f, 0.20f, 0.98f),
                 pressedColor: new Color(0.32f, 0.10f, 0.14f, 1f),

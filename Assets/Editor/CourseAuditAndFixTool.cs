@@ -218,6 +218,18 @@ namespace OnlyUp.EditorTools
             RunSpreadAndFivePointFix(applyFixes: false, runLayoutSpread: false);
         }
 
+        [MenuItem("Tools/LevelDesign/Scan 040 & 084 Invisible Walls (Read-Only)", priority = 16)]
+        public static void Scan040And084InvisibleWallsReadOnly()
+        {
+            RunScanAndFix040And084InvisibleWalls(applyFixes: false);
+        }
+
+        [MenuItem("Tools/LevelDesign/Scan And Fix 040 & 084 Invisible Walls", priority = 17)]
+        public static void ScanAndFix040And084InvisibleWalls()
+        {
+            RunScanAndFix040And084InvisibleWalls(applyFixes: true);
+        }
+
         private static readonly string[] ToppledRebuildExcludeKeywords =
         {
             "Tree", "Leaf", "Leaves", "Grass", "Foliage", "Bush", "Plant", "Flower", "Shrub", "Palm", "Trunk", "Canopy",
@@ -843,7 +855,7 @@ namespace OnlyUp.EditorTools
                 existingBoxCol.enabled = true;
                 existingBoxCol.isTrigger = false;
                 existingBoxCol.center = (adjMin + adjMax) * 0.5f;
-                existingBoxCol.size = Vector3.Max(adjMax - adjMin, new Vector3(0.02f, 0.02f, 0.02f));
+                existingBoxCol.size = Vector3.Max(adjMax - adjMin, new Vector3(0.02f / sx, 0.02f / sy, 0.02f / sz));
                 EditorUtility.SetDirty(existingBoxCol);
                 return modified;
             }
@@ -855,9 +867,9 @@ namespace OnlyUp.EditorTools
                 float insetY = Mathf.Min(0.02f / sy, partSize.y * 0.08f);
                 float insetZ = Mathf.Min(0.02f / sz, partSize.z * 0.08f);
                 Vector3 solidSize = new Vector3(
-                    Mathf.Max(0.05f, partSize.x - insetX * 2f),
-                    Mathf.Max(0.05f, partSize.y - insetY * 2f),
-                    Mathf.Max(0.05f, partSize.z - insetZ * 2f));
+                    Mathf.Max(0.05f / sx, partSize.x - insetX * 2f),
+                    Mathf.Max(0.05f / sy, partSize.y - insetY * 2f),
+                    Mathf.Max(0.05f / sz, partSize.z - insetZ * 2f));
                 Vector3 solidCenter = (partMin + partMax) * 0.5f;
 
                 if (existingBoxCol == null)
@@ -914,7 +926,9 @@ namespace OnlyUp.EditorTools
 
                     float insetX = Mathf.Min(0.04f / sx, (maxBX - minBX) * 0.08f);
                     float insetZ = Mathf.Min(0.04f / sz, (maxBZ - minBZ) * 0.08f);
-                    float baseThickLocal = Mathf.Clamp(0.35f / sy, 0.05f, partSize.y * 0.45f);
+                    float maxBaseThickLocal = Mathf.Max(0.0001f, partSize.y * 0.45f);
+                    float minBaseThickLocal = Mathf.Min(0.05f / sy, maxBaseThickLocal);
+                    float baseThickLocal = Mathf.Clamp(0.35f / sy, minBaseThickLocal, maxBaseThickLocal);
 
                     float bw = (maxBX - minBX) - insetX * 2f;
                     float bd = (maxBZ - minBZ) - insetZ * 2f;
@@ -4960,6 +4974,921 @@ namespace OnlyUp.EditorTools
             foreach (GameObject root in scene.GetRootGameObjects())
                 list.AddRange(root.GetComponentsInChildren<T>(true));
             return list;
+        }
+
+        // =================================================================================================
+        // 精準掃描並修復 040_C03_NYC_TiltedR* 與 084_C07_NYC_TiltedR* 兩處隱形牆（嚴禁移動/旋轉/縮放/刪除平台、陷阱、存檔點與貼花）
+        // =================================================================================================
+
+        private struct RoofSurfaceProfile
+        {
+            public bool IsValid;
+            public MeshFilter PrimaryMeshFilter;
+            public Vector3 MeshBodyMin;
+            public Vector3 MeshBodyMax;
+            public float DominantRoofY;
+            public float DominantRoofArea;
+            public bool HasHigherTier;
+            public float HigherTierY;
+            public float HigherTierMinX;
+            public float HigherTierMaxX;
+            public float HigherTierMinZ;
+            public float HigherTierMaxZ;
+        }
+
+        private static void RunScanAndFix040And084InvisibleWalls(bool applyFixes)
+        {
+            Scene activeScene = SceneManager.GetActiveScene();
+            if (!activeScene.IsValid() || !activeScene.isLoaded)
+            {
+                Debug.LogError("[ScanFix040_084] 找不到有效的開啟中場景。");
+                return;
+            }
+
+            GameObject remodelRoot = FindRootObjectByName(activeScene, RemodelRootName);
+            var savedActiveStates = new List<(GameObject go, bool wasActive)>();
+
+            int undoGroup = -1;
+            if (applyFixes)
+            {
+                Undo.IncrementCurrentGroup();
+                Undo.SetCurrentGroupName("Scan And Fix 040 & 084 Invisible Walls");
+                undoGroup = Undo.GetCurrentGroup();
+            }
+
+            var sb = new StringBuilder();
+            string modeTitle = applyFixes ? "掃描與精準修復報告" : "唯讀掃描報告（未套用修改）";
+            sb.AppendLine($"========== [ScanFix040_084] 040 & 084 隱形牆{modeTitle}（場景：{activeScene.name}）==========");
+            sb.AppendLine("  ※ 安全承諾：嚴格零移動、零旋轉、零縮放、零刪除任何平台／陷阱／存檔點／Decal Projector 貼花。");
+
+            int totalAnomalies = 0;
+            int totalFixed = 0;
+
+            try
+            {
+                if (remodelRoot != null)
+                {
+                    if (!remodelRoot.activeSelf)
+                    {
+                        savedActiveStates.Add((remodelRoot, false));
+                        remodelRoot.SetActive(true);
+                    }
+                    for (int i = 0; i < remodelRoot.transform.childCount; i++)
+                    {
+                        GameObject ch = remodelRoot.transform.GetChild(i).gameObject;
+                        if (ch != null && !ch.activeSelf)
+                        {
+                            savedActiveStates.Add((ch, false));
+                            ch.SetActive(true);
+                        }
+                    }
+                }
+                Physics.SyncTransforms();
+
+                Transform chunk01 = FindTransformByNamePrefix(activeScene, "Chunk_01_100_200m");
+                Transform chunk03 = FindTransformByNamePrefix(activeScene, "Chunk_03_300_400m");
+
+                Transform t040 = FindDirectOrChildByPrefix(chunk01, "040_C03_NYC_TiltedR")
+                                 ?? FindTransformByNamePrefix(activeScene, "040_C03_NYC_TiltedR");
+                Transform t041 = FindDirectOrChildByPrefix(chunk01, "041_C03_Ramp_3")
+                                 ?? FindTransformByNamePrefix(activeScene, "041_C03_Ramp_3");
+                Transform t084 = FindDirectOrChildByPrefix(chunk03, "084_C07_NYC_TiltedR")
+                                 ?? FindTransformByNamePrefix(activeScene, "084_C07_NYC_TiltedR");
+
+                // 1. 第一處隱形牆：040_C03_NYC_TiltedR*
+                sb.AppendLine();
+                sb.AppendLine("=== [1] 第一處掃描：Chunk_01_100_200m / 040_C03_NYC_TiltedR* ===");
+                if (t040 == null)
+                {
+                    sb.AppendLine("  [警告] 找不到 040_C03_NYC_TiltedR* 物件。");
+                }
+                else
+                {
+                    AuditAndOptionallyFixTargetBuilding(
+                        t040,
+                        is084TwoTier: false,
+                        applyFixes: applyFixes,
+                        sb: sb,
+                        ref totalAnomalies,
+                        ref totalFixed);
+                }
+
+                // 1B. 確認 040 與 041_C03_Ramp_3 下方的大面積紅橘色半透明平面
+                sb.AppendLine();
+                sb.AppendLine("--- [1B] 040 與 041_C03_Ramp_3 下方紅橘色半透明平面確認 ---");
+                InspectRedOrangePlaneUnder040And041(activeScene, t040, t041, sb);
+
+                // 2. 第二處隱形牆：084_C07_NYC_TiltedR*
+                sb.AppendLine();
+                sb.AppendLine("=== [2] 第二處掃描：Chunk_03_300_400m / 084_C07_NYC_TiltedR* ===");
+                if (t084 == null)
+                {
+                    sb.AppendLine("  [警告] 找不到 084_C07_NYC_TiltedR* 物件。");
+                }
+                else
+                {
+                    AuditAndOptionallyFixTargetBuilding(
+                        t084,
+                        is084TwoTier: true,
+                        applyFixes: applyFixes,
+                        sb: sb,
+                        ref totalAnomalies,
+                        ref totalFixed);
+                }
+
+                if (applyFixes)
+                {
+                    Physics.SyncTransforms();
+                    if (totalFixed > 0)
+                    {
+                        EditorSceneManager.MarkSceneDirty(activeScene);
+                    }
+                }
+            }
+            finally
+            {
+                for (int i = savedActiveStates.Count - 1; i >= 0; i--)
+                {
+                    if (savedActiveStates[i].go != null)
+                        savedActiveStates[i].go.SetActive(savedActiveStates[i].wasActive);
+                }
+                Physics.SyncTransforms();
+                if (applyFixes && undoGroup >= 0)
+                {
+                    Undo.CollapseUndoOperations(undoGroup);
+                }
+                SceneView.RepaintAll();
+            }
+
+            sb.AppendLine();
+            sb.AppendLine($"========== 總結：共偵測 {totalAnomalies} 處異常 Collider｜已精準修正 {totalFixed} 處 ==========");
+            if (applyFixes)
+            {
+                sb.AppendLine("  • 已呼叫 Physics.SyncTransforms()；支援 Ctrl+Z 復原，確認 Scene 視窗無誤後請按 Ctrl+S 存檔。");
+            }
+            sb.AppendLine("=====================================================================================================");
+            Debug.Log(sb.ToString());
+        }
+
+        private static void AuditAndOptionallyFixTargetBuilding(
+            Transform buildingRoot,
+            bool is084TwoTier,
+            bool applyFixes,
+            StringBuilder sb,
+            ref int totalAnomalies,
+            ref int totalFixed)
+        {
+            Transform bodyRef = buildingRoot.Find("TiltedNycBody") ?? buildingRoot;
+            RoofSurfaceProfile profile = AnalyzeVisibleRoofSurface(buildingRoot, bodyRef);
+
+            sb.AppendLine($"  根物件：{GetHierarchyPath(buildingRoot)} | worldPos={FmtV3(buildingRoot.position)}");
+            if (profile.IsValid)
+            {
+                sb.AppendLine($"  可見屋頂主網格：{GetHierarchyPath(profile.PrimaryMeshFilter.transform)} | localScale={FmtV3(profile.PrimaryMeshFilter.transform.localScale)} | lossyScale={FmtV3(profile.PrimaryMeshFilter.transform.lossyScale)}");
+                sb.AppendLine($"  可見屋頂 Body Local 範圍：min={FmtV3(profile.MeshBodyMin)} ~ max={FmtV3(profile.MeshBodyMax)} | 主平頂高度 Y_body={profile.DominantRoofY:F2}m (面積 {profile.DominantRoofArea:F1}m²)");
+                if (profile.HasHigherTier)
+                {
+                    sb.AppendLine($"  偵測到雙層高低屋頂：高層凸起小間 Y_body={profile.HigherTierY:F2}m，足跡 X=[{profile.HigherTierMinX:F2}..{profile.HigherTierMaxX:F2}], Z=[{profile.HigherTierMinZ:F2}..{profile.HigherTierMaxZ:F2}]");
+                }
+            }
+            else
+            {
+                sb.AppendLine("  [警告] 無法解析主體屋頂 MeshFilter，改以 Transform 階層掃描。");
+            }
+
+            // (A) 逐一掃描所有子物件的 Collider 與 DecalProjector
+            sb.AppendLine("  ▸ [子物件 Collider 完整清單]：");
+            Collider[] allCols = buildingRoot.GetComponentsInChildren<Collider>(true);
+            var anomalyList = new List<(Collider col, string reason)>();
+
+            for (int i = 0; i < allCols.Length; i++)
+            {
+                Collider col = allCols[i];
+                if (col == null) continue;
+
+                ComputeColliderBodyRange(col, bodyRef, out Vector3 minB, out Vector3 maxB);
+                Bounds wb = col.bounds;
+                string path = GetHierarchyPath(col.transform);
+                string typeTag = col.GetType().Name;
+                string extraInfo = "";
+                if (col is BoxCollider bc)
+                {
+                    extraInfo = $" | localCenter={FmtV3Precise(bc.center)} localSize={FmtV3Precise(bc.size)}";
+                }
+                else if (col is MeshCollider mc)
+                {
+                    extraInfo = $" | convex={mc.convex} mesh={(mc.sharedMesh != null ? mc.sharedMesh.name : "null")}";
+                }
+
+                string anomalyReason = DiagnoseBuildingColliderAnomaly(col, bodyRef, profile, is084TwoTier, minB, maxB);
+                bool isAbnormal = !string.IsNullOrEmpty(anomalyReason);
+                string statusTag = isAbnormal ? $"[★異常：{anomalyReason}]" : "[正常]";
+
+                sb.AppendLine($"    - {statusTag} {typeTag} @ {path}");
+                sb.AppendLine($"        enabled={col.enabled} isTrigger={col.isTrigger} | worldPos={FmtV3(col.transform.position)} | lossyScale={FmtV3(col.transform.lossyScale)}");
+                sb.AppendLine($"        bounds.center={FmtV3(wb.center)} bounds.size={FmtV3(wb.size)} | BodyY=[{minB.y:F3}..{maxB.y:F3}] BodyX=[{minB.x:F2}..{maxB.x:F2}] BodyZ=[{minB.z:F2}..{maxB.z:F2}]{extraInfo}");
+
+                if (isAbnormal)
+                {
+                    anomalyList.Add((col, anomalyReason));
+                    totalAnomalies++;
+                }
+            }
+
+            // 檢查 Decal Projector（純視覺無碰撞，切勿誤刪）
+            var decalPaths = new List<string>();
+            foreach (Component comp in buildingRoot.GetComponentsInChildren<Component>(true))
+            {
+                if (comp == null) continue;
+                string tn = comp.GetType().Name;
+                if (tn.IndexOf("DecalProjector", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    decalPaths.Add($"{GetHierarchyPath(comp.transform)} (lossyScale={FmtV3(comp.transform.lossyScale)})");
+                }
+            }
+            if (decalPaths.Count > 0)
+            {
+                sb.AppendLine($"  ▸ [Decal Projector 貼花提示]：共 {decalPaths.Count} 個（皆為純視覺無碰撞元件；在 Scene 視窗顯示的白色大線框方塊為貼花投射框，已完整保留未刪除）：");
+                for (int i = 0; i < decalPaths.Count; i++)
+                {
+                    sb.AppendLine($"    • {decalPaths[i]}");
+                }
+            }
+
+            // (B) 修正前 Physics.OverlapBox 屋頂正上方空氣掃描
+            ScanAirSpaceWithOverlapBox(buildingRoot, bodyRef, profile, is084TwoTier, "修正前", sb);
+
+            // (C) 套用精準修正
+            if (applyFixes && profile.IsValid)
+            {
+                sb.AppendLine("  ▸ [執行精準裁切與修正]：");
+                int fixedHere = 0;
+
+                for (int i = 0; i < anomalyList.Count; i++)
+                {
+                    Collider col = anomalyList[i].col;
+                    if (col == null) continue;
+
+                    if (col is BoxCollider roofBox &&
+                        col.transform.name.IndexOf("roof", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        MeshFilter mf = col.GetComponent<MeshFilter>();
+                        if (mf != null && mf.sharedMesh != null &&
+                            TrimRoofBoxColliderPreservingScale(mf, roofBox, out string summary))
+                        {
+                            sb.AppendLine($"    ✔ 已裁切 {GetHierarchyPath(col.transform)} [BoxCollider]：{summary}");
+                            fixedHere++;
+                            totalFixed++;
+                        }
+                    }
+                    else if (col is BoxCollider deckBox &&
+                             col.transform.name == ToppledDeckChildName)
+                    {
+                        if (TrimWalkableDeckColliderToVisibleRoof(deckBox, bodyRef, profile, out string summary))
+                        {
+                            sb.AppendLine($"    ✔ 已裁切 {GetHierarchyPath(col.transform)} [ToppledFacade_WalkableDeck]：{summary}");
+                            fixedHere++;
+                            totalFixed++;
+                        }
+                    }
+                    else if (col is BoxCollider capBox &&
+                             col.transform.name.StartsWith("BottomCap", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (TrimBottomCapColliderToVisibleUnderside(capBox, bodyRef, profile, out string summary))
+                        {
+                            sb.AppendLine($"    ✔ 已裁切 {GetHierarchyPath(col.transform)} [BottomCap]：{summary}");
+                            fixedHere++;
+                            totalFixed++;
+                        }
+                    }
+                    else if (col is MeshCollider ropeCol &&
+                             col.transform.name.IndexOf("rope", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        Undo.RecordObject(ropeCol, "Disable Decorative Rope MeshCollider");
+                        ropeCol.enabled = false;
+                        EditorUtility.SetDirty(ropeCol);
+                        sb.AppendLine($"    ✔ 已停用裝飾繩索多餘碰撞體 {GetHierarchyPath(col.transform)} [MeshCollider.enabled=false]（保留外觀不刪除）");
+                        fixedHere++;
+                        totalFixed++;
+                    }
+                }
+
+                if (fixedHere == 0)
+                {
+                    sb.AppendLine("    • 此處無需修正（所有碰撞體皆已貼齊可見邊界）。");
+                }
+
+                Physics.SyncTransforms();
+                ScanAirSpaceWithOverlapBox(buildingRoot, bodyRef, profile, is084TwoTier, "修正後驗證", sb);
+            }
+        }
+
+        private static RoofSurfaceProfile AnalyzeVisibleRoofSurface(Transform buildingRoot, Transform bodyRef)
+        {
+            var profile = new RoofSurfaceProfile { IsValid = false };
+            MeshFilter primaryMf = null;
+            int bestScore = int.MinValue;
+
+            MeshFilter[] filters = buildingRoot.GetComponentsInChildren<MeshFilter>(true);
+            for (int i = 0; i < filters.Length; i++)
+            {
+                MeshFilter mf = filters[i];
+                if (mf == null || mf.sharedMesh == null || mf.sharedMesh.vertexCount < 8) continue;
+                string n = mf.name;
+                if (n.StartsWith("BottomCap", StringComparison.OrdinalIgnoreCase) ||
+                    n == ToppledDeckChildName ||
+                    n.IndexOf("rope", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    n.IndexOf("decal", StringComparison.OrdinalIgnoreCase) >= 0)
+                    continue;
+
+                int score = mf.sharedMesh.vertexCount;
+                if (n.IndexOf("roof", StringComparison.OrdinalIgnoreCase) >= 0) score += 100000;
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    primaryMf = mf;
+                }
+            }
+
+            if (primaryMf == null) return profile;
+
+            Mesh mesh = primaryMf.sharedMesh;
+            Vector3[] verts = null;
+            int[] tris = null;
+            try
+            {
+                verts = mesh.vertices;
+                tris = mesh.triangles;
+            }
+            catch
+            {
+                verts = null;
+                tris = null;
+            }
+            if (verts == null || verts.Length < 4 || tris == null || tris.Length < 3) return profile;
+
+            Matrix4x4 toBody = bodyRef.worldToLocalMatrix * primaryMf.transform.localToWorldMatrix;
+            Vector3[] bVerts = new Vector3[verts.Length];
+            Vector3 minB = new Vector3(float.PositiveInfinity, float.PositiveInfinity, float.PositiveInfinity);
+            Vector3 maxB = new Vector3(float.NegativeInfinity, float.NegativeInfinity, float.NegativeInfinity);
+
+            for (int i = 0; i < verts.Length; i++)
+            {
+                Vector3 bp = toBody.MultiplyPoint3x4(verts[i]);
+                bVerts[i] = bp;
+                minB = Vector3.Min(minB, bp);
+                maxB = Vector3.Max(maxB, bp);
+            }
+
+            // 以 0.1m 高度分桶統計所有水平朝上面（|normal.y| > 0.85）面積與足跡
+            var buckets = new Dictionary<int, (float area, float sumY, float minX, float maxX, float minZ, float maxZ)>();
+            for (int t = 0; t + 2 < tris.Length; t += 3)
+            {
+                Vector3 a = bVerts[tris[t]];
+                Vector3 b = bVerts[tris[t + 1]];
+                Vector3 c = bVerts[tris[t + 2]];
+                Vector3 cross = Vector3.Cross(b - a, c - a);
+                float mag = cross.magnitude;
+                if (mag < 1e-6f) continue;
+
+                float area = 0.5f * mag;
+                float ny = cross.y / mag;
+                if (Mathf.Abs(ny) < 0.85f) continue;
+
+                float avgY = (a.y + b.y + c.y) / 3f;
+                // 只計入屋頂上半部（排除最底面）
+                if (avgY < minB.y + (maxB.y - minB.y) * 0.35f) continue;
+
+                int key = Mathf.RoundToInt(avgY * 5f); // 0.2m bucket
+                if (!buckets.TryGetValue(key, out var st))
+                {
+                    st = (0f, 0f, float.PositiveInfinity, float.NegativeInfinity, float.PositiveInfinity, float.NegativeInfinity);
+                }
+                st.area += area;
+                st.sumY += avgY * area;
+                st.minX = Mathf.Min(st.minX, Mathf.Min(a.x, Mathf.Min(b.x, c.x)));
+                st.maxX = Mathf.Max(st.maxX, Mathf.Max(a.x, Mathf.Max(b.x, c.x)));
+                st.minZ = Mathf.Min(st.minZ, Mathf.Min(a.z, Mathf.Min(b.z, c.z)));
+                st.maxZ = Mathf.Max(st.maxZ, Mathf.Max(a.z, Mathf.Max(b.z, c.z)));
+                buckets[key] = st;
+            }
+
+            float domY = maxB.y;
+            float domArea = 0f;
+            foreach (var kv in buckets)
+            {
+                if (kv.Value.area > domArea)
+                {
+                    domArea = kv.Value.area;
+                    domY = kv.Value.sumY / Mathf.Max(0.0001f, kv.Value.area);
+                }
+            }
+
+            float totalFootprint = Mathf.Max(0.1f, (maxB.x - minB.x) * (maxB.z - minB.z));
+            bool hasHigh = false;
+            float highY = domY;
+            float hMinX = 0f, hMaxX = 0f, hMinZ = 0f, hMaxZ = 0f;
+            float bestHighArea = 0f;
+
+            foreach (var kv in buckets)
+            {
+                float y = kv.Value.sumY / Mathf.Max(0.0001f, kv.Value.area);
+                float fp = (kv.Value.maxX - kv.Value.minX) * (kv.Value.maxZ - kv.Value.minZ);
+                if (y >= domY + 1.5f && kv.Value.area >= 12f && fp < totalFootprint * 0.65f && kv.Value.area > bestHighArea)
+                {
+                    hasHigh = true;
+                    bestHighArea = kv.Value.area;
+                    highY = y;
+                    hMinX = kv.Value.minX;
+                    hMaxX = kv.Value.maxX;
+                    hMinZ = kv.Value.minZ;
+                    hMaxZ = kv.Value.maxZ;
+                }
+            }
+
+            profile.IsValid = true;
+            profile.PrimaryMeshFilter = primaryMf;
+            profile.MeshBodyMin = minB;
+            profile.MeshBodyMax = maxB;
+            profile.DominantRoofY = domY;
+            profile.DominantRoofArea = domArea;
+            profile.HasHigherTier = hasHigh;
+            profile.HigherTierY = highY;
+            profile.HigherTierMinX = hMinX;
+            profile.HigherTierMaxX = hMaxX;
+            profile.HigherTierMinZ = hMinZ;
+            profile.HigherTierMaxZ = hMaxZ;
+            return profile;
+        }
+
+        private static string DiagnoseBuildingColliderAnomaly(
+            Collider col,
+            Transform bodyRef,
+            RoofSurfaceProfile profile,
+            bool is084TwoTier,
+            Vector3 minB,
+            Vector3 maxB)
+        {
+            if (col == null || !col.enabled || col.isTrigger || !profile.IsValid) return null;
+
+            // 1. 屋頂 Mesh 上的額外 BoxCollider（Scale 100 誤算 0.05 導致巨型隱形方塊）
+            if (col is BoxCollider roofBox && col.transform.name.IndexOf("roof", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                float protrudeAboveRoof = maxB.y - profile.MeshBodyMax.y;
+                if (protrudeAboveRoof > 0.15f)
+                {
+                    return $"Scale 100 座標換算異常（BoxCollider 凸出可見屋頂頂面 +{protrudeAboveRoof:F2}m 伸入半空）";
+                }
+
+                float sy = Mathf.Max(0.0001f, col.transform.TransformVector(Vector3.up).magnitude);
+                float worldHeight = roofBox.size.y * sy;
+                if (is084TwoTier && maxB.y > profile.DominantRoofY + 0.35f)
+                {
+                    return $"Scale 100 座標換算異常（BoxCollider 高達 {worldHeight:F2}m，貫穿低屋頂伸入至 BodyY={maxB.y:F2}m 並凸出牆面）";
+                }
+            }
+
+            // 2. ToppledFacade_WalkableDeck 誤包高低兩層或超出可見屋頂
+            if (col is BoxCollider && col.transform.name == ToppledDeckChildName)
+            {
+                if (profile.HasHigherTier && maxB.y > profile.DominantRoofY + 0.50f)
+                {
+                    float fullW = profile.MeshBodyMax.x - profile.MeshBodyMin.x;
+                    float fullL = profile.MeshBodyMax.z - profile.MeshBodyMin.z;
+                    float deckW = maxB.x - minB.x;
+                    float deckL = maxB.z - minB.z;
+                    if (deckW > fullW * 0.70f && deckL > fullL * 0.70f)
+                    {
+                        return $"誤包高低雙層屋頂（在低黑屋頂 Y={profile.DominantRoofY:F2}m 上方 {minB.y - profile.DominantRoofY:F2}~{maxB.y - profile.DominantRoofY:F2}m 懸空形成整片隱形牆/天花板）";
+                    }
+                }
+                if (maxB.y > profile.MeshBodyMax.y + 0.15f)
+                {
+                    return $"ToppledFacade_WalkableDeck 超出可見屋頂 +{maxB.y - profile.MeshBodyMax.y:F2}m";
+                }
+            }
+
+            // 3. BottomCap / BottomCap_Underside 超出屋頂面
+            if (col.transform.name.StartsWith("BottomCap", StringComparison.OrdinalIgnoreCase))
+            {
+                if (maxB.y > profile.DominantRoofY + 0.15f && maxB.y > profile.MeshBodyMax.y + 0.10f)
+                {
+                    return $"BottomCap 超出可見屋頂 +{maxB.y - profile.MeshBodyMax.y:F2}m";
+                }
+            }
+
+            // 4. 裝飾繩索 rope 誤掛 MeshCollider 且凸出屋頂上方
+            if (col is MeshCollider && col.transform.name.IndexOf("rope", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                if (maxB.y > profile.MeshBodyMax.y + 0.10f)
+                {
+                    return $"裝飾繩索誤掛實心 MeshCollider 且凸出最高屋頂 +{maxB.y - profile.MeshBodyMax.y:F2}m";
+                }
+            }
+
+            return null;
+        }
+
+        private static void ScanAirSpaceWithOverlapBox(
+            Transform buildingRoot,
+            Transform bodyRef,
+            RoofSurfaceProfile profile,
+            bool is084TwoTier,
+            string phaseTag,
+            StringBuilder sb)
+        {
+            if (!profile.IsValid) return;
+
+            var hitSet = new HashSet<Collider>();
+            var probeDescriptions = new List<string>();
+
+            void RunBoxProbe(string probeLabel, Vector3 bodyMin, Vector3 bodyMax)
+            {
+                Vector3 bodyCenter = (bodyMin + bodyMax) * 0.5f;
+                Vector3 bodyHalf = (bodyMax - bodyMin) * 0.5f;
+                if (bodyHalf.x <= 0.05f || bodyHalf.y <= 0.05f || bodyHalf.z <= 0.05f) return;
+
+                Vector3 worldCenter = bodyRef.TransformPoint(bodyCenter);
+                Vector3 scale = bodyRef.lossyScale;
+                Vector3 worldHalf = new Vector3(
+                    Mathf.Abs(bodyHalf.x * scale.x),
+                    Mathf.Abs(bodyHalf.y * scale.y),
+                    Mathf.Abs(bodyHalf.z * scale.z));
+
+                Collider[] cols = Physics.OverlapBox(worldCenter, worldHalf, bodyRef.rotation, ~0, QueryTriggerInteraction.Ignore);
+                probeDescriptions.Add($"{probeLabel}(worldCenter={FmtV3(worldCenter)}, size={FmtV3(worldHalf * 2f)}, hits={cols.Length})");
+                for (int i = 0; i < cols.Length; i++)
+                {
+                    if (cols[i] != null && !cols[i].isTrigger) hitSet.Add(cols[i]);
+                }
+            }
+
+            if (!is084TwoTier)
+            {
+                // 040：掃描平頂屋頂正上方 +0.30m ~ +5.50m 的半空區域
+                RunBoxProbe(
+                    "040屋頂正上方空氣區",
+                    new Vector3(profile.MeshBodyMin.x + 0.10f, profile.MeshBodyMax.y + 0.30f, profile.MeshBodyMin.z + 0.10f),
+                    new Vector3(profile.MeshBodyMax.x - 0.10f, profile.MeshBodyMax.y + 5.50f, profile.MeshBodyMax.z - 0.10f));
+            }
+            else
+            {
+                // 084：掃描左低黑色屋頂正上方、紅雷射門與尖刺周圍的空氣區域（避開右高灰凸起小間實體範圍）
+                float lowTop = profile.DominantRoofY;
+                if (profile.HasHigherTier)
+                {
+                    // 左側低黑屋頂全段（X < 高層小間左緣）
+                    RunBoxProbe(
+                        "084左低黑屋頂上方空氣區",
+                        new Vector3(profile.MeshBodyMin.x + 0.15f, lowTop + 0.55f, profile.MeshBodyMin.z + 0.15f),
+                        new Vector3(profile.HigherTierMinX - 0.20f, lowTop + 4.30f, profile.MeshBodyMax.z - 0.15f));
+
+                    // 右前方低黑屋頂區（Z > 高層小間前緣）
+                    RunBoxProbe(
+                        "084前段低黑屋頂上方空氣區",
+                        new Vector3(profile.HigherTierMinX - 0.20f, lowTop + 0.55f, profile.HigherTierMaxZ + 0.20f),
+                        new Vector3(profile.MeshBodyMax.x - 0.15f, lowTop + 4.30f, profile.MeshBodyMax.z - 0.15f));
+                }
+                else
+                {
+                    RunBoxProbe(
+                        "084低屋頂上方空氣區",
+                        new Vector3(profile.MeshBodyMin.x + 0.15f, lowTop + 0.55f, profile.MeshBodyMin.z + 0.15f),
+                        new Vector3(profile.MeshBodyMax.x - 0.15f, lowTop + 4.30f, profile.MeshBodyMax.z - 0.15f));
+                }
+            }
+
+            sb.AppendLine($"  ▸ [Physics.OverlapBox 半空掃描（{phaseTag}）]：{string.Join(" ; ", probeDescriptions)}");
+            if (hitSet.Count == 0)
+            {
+                sb.AppendLine("    • 0 個非 Trigger Collider 重疊於屋頂上方空氣區（完全暢通無隱形牆）。");
+                return;
+            }
+
+            int buildingSelfHits = 0;
+            foreach (Collider col in hitSet)
+            {
+                bool isSelfBuilding = col.transform.IsChildOf(buildingRoot);
+                if (isSelfBuilding) buildingSelfHits++;
+                Bounds wb = col.bounds;
+                string localStr = col is BoxCollider bc
+                    ? $" | localCenter={FmtV3Precise(bc.center)} localSize={FmtV3Precise(bc.size)}"
+                    : "";
+                string ownerTag = isSelfBuilding ? "[★本棟異常伸入半空]" : "[周邊擺設/道具]";
+                sb.AppendLine($"    - {ownerTag} {col.GetType().Name} @ {GetHierarchyPath(col.transform)}");
+                sb.AppendLine($"        worldPos={FmtV3(col.transform.position)} | bounds.center={FmtV3(wb.center)} bounds.size={FmtV3(wb.size)}{localStr}");
+            }
+            sb.AppendLine($"    • 本棟建築伸入半空之非 Trigger Collider 數量：{buildingSelfHits}（其餘 {hitSet.Count - buildingSelfHits} 個為屋頂上手動擺放的交通錐/護欄/路牌道具）。");
+        }
+
+        private static void InspectRedOrangePlaneUnder040And041(Scene activeScene, Transform t040, Transform t041, StringBuilder sb)
+        {
+            List<KillZone> killZones = CollectComponentsInScene<KillZone>(activeScene);
+            if (killZones.Count == 0)
+            {
+                sb.AppendLine("  • 場景中找不到 KillZone 物件。");
+            }
+            else
+            {
+                for (int i = 0; i < killZones.Count; i++)
+                {
+                    KillZone kz = killZones[i];
+                    if (kz == null) continue;
+                    BoxCollider bc = kz.GetComponent<BoxCollider>();
+                    Bounds wb = bc != null ? bc.bounds : new Bounds(kz.transform.position, Vector3.zero);
+                    float dy040 = t040 != null ? (t040.position.y - wb.max.y) : 0f;
+                    float dy041 = t041 != null ? (t041.position.y - wb.max.y) : 0f;
+                    sb.AppendLine($"  • 確認為 KillZone：{GetHierarchyPath(kz.transform)}");
+                    sb.AppendLine($"      worldPos={FmtV3(kz.transform.position)} | isTrigger={(bc != null && bc.isTrigger)} | bounds.center={FmtV3(wb.center)} bounds.size={FmtV3(wb.size)} (Y:[{wb.min.y:F1}m..{wb.max.y:F1}m])");
+                    sb.AppendLine($"      垂直距離：位於 040 下方 {dy040:F1}m、041_C03_Ramp_3 下方 {dy041:F1}m（由 KillZone.OnDrawGizmos() 繪製 RGBA(1,0.15,0.15,0.28) 700×24×700 大面積紅橘色半透明方塊，並非誤放在半空中的碰撞平面）。");
+                }
+            }
+
+            // 額外排查 040 / 041 正下方 50m 內是否有任何其他大型平面或 Trigger
+            float refY = t040 != null ? t040.position.y : 175f;
+            Vector3 refXZ = t040 != null ? t040.position : Vector3.zero;
+            int nearbyLargePlanes = 0;
+            foreach (GameObject root in activeScene.GetRootGameObjects())
+            {
+                if (root == null) continue;
+                foreach (Collider col in root.GetComponentsInChildren<Collider>(true))
+                {
+                    if (col == null || col.GetComponent<KillZone>() != null) continue;
+                    Bounds b = col.bounds;
+                    if ((b.size.x >= 25f || b.size.z >= 25f) &&
+                        b.max.y <= refY + 5f && b.min.y >= refY - 60f &&
+                        Vector2.Distance(new Vector2(b.center.x, b.center.z), new Vector2(refXZ.x, refXZ.z)) <= 60f)
+                    {
+                        nearbyLargePlanes++;
+                        sb.AppendLine($"  • [額外發現大型平面] {GetHierarchyPath(col.transform)} | isTrigger={col.isTrigger} | bounds.center={FmtV3(b.center)} bounds.size={FmtV3(b.size)}");
+                    }
+                }
+            }
+            if (nearbyLargePlanes == 0)
+            {
+                sb.AppendLine("  • 040 與 041 下方 60m 範圍內無任何其他誤放的大型平面或 Trigger。");
+            }
+        }
+
+        private static bool TrimRoofBoxColliderPreservingScale(MeshFilter mf, BoxCollider boxCol, out string summary)
+        {
+            summary = "";
+            Mesh mesh = mf.sharedMesh;
+            Transform t = mf.transform;
+            Vector3[] verts = mesh.vertices;
+            if (verts == null || verts.Length < 4) return false;
+
+            Vector3 partMin = new Vector3(float.PositiveInfinity, float.PositiveInfinity, float.PositiveInfinity);
+            Vector3 partMax = new Vector3(float.NegativeInfinity, float.NegativeInfinity, float.NegativeInfinity);
+            for (int i = 0; i < verts.Length; i++)
+            {
+                partMin = Vector3.Min(partMin, verts[i]);
+                partMax = Vector3.Max(partMax, verts[i]);
+            }
+            Vector3 partSize = partMax - partMin;
+
+            float sx = Mathf.Max(0.0001f, t.TransformVector(Vector3.right).magnitude);
+            float sy = Mathf.Max(0.0001f, t.TransformVector(Vector3.up).magnitude);
+            float sz = Mathf.Max(0.0001f, t.TransformVector(Vector3.forward).magnitude);
+
+            // 只取底部 40% 高度層的密集足跡，避免包進高層突出牆或半空
+            float baseCutY = partMin.y + partSize.y * 0.42f;
+            var bx = new List<float>(verts.Length);
+            var bz = new List<float>(verts.Length);
+            for (int i = 0; i < verts.Length; i++)
+            {
+                if (verts[i].y <= baseCutY)
+                {
+                    bx.Add(verts[i].x);
+                    bz.Add(verts[i].z);
+                }
+            }
+
+            float minBX = partMin.x, maxBX = partMax.x;
+            float minBZ = partMin.z, maxBZ = partMax.z;
+            if (bx.Count >= 6)
+            {
+                bx.Sort();
+                bz.Sort();
+                minBX = bx[Mathf.Clamp(Mathf.FloorToInt(bx.Count * 0.05f), 0, bx.Count - 1)];
+                maxBX = bx[Mathf.Clamp(Mathf.CeilToInt(bx.Count * 0.95f) - 1, 0, bx.Count - 1)];
+                minBZ = bz[Mathf.Clamp(Mathf.FloorToInt(bz.Count * 0.05f), 0, bz.Count - 1)];
+                maxBZ = bz[Mathf.Clamp(Mathf.CeilToInt(bz.Count * 0.95f) - 1, 0, bz.Count - 1)];
+            }
+
+            float insetX = Mathf.Min(0.04f / sx, (maxBX - minBX) * 0.08f);
+            float insetZ = Mathf.Min(0.04f / sz, (maxBZ - minBZ) * 0.08f);
+            float maxBaseThickLocal = Mathf.Max(0.00005f, partSize.y * 0.45f);
+            float minBaseThickLocal = Mathf.Min(0.05f / sy, maxBaseThickLocal);
+            float baseThickLocal = Mathf.Clamp(0.35f / sy, minBaseThickLocal, maxBaseThickLocal);
+
+            Vector3 newCenter = new Vector3(
+                (minBX + maxBX) * 0.5f,
+                partMin.y + baseThickLocal * 0.5f,
+                (minBZ + maxBZ) * 0.5f);
+            Vector3 newSize = new Vector3(
+                Mathf.Max(0.05f / sx, (maxBX - minBX) - insetX * 2f),
+                baseThickLocal,
+                Mathf.Max(0.05f / sz, (maxBZ - minBZ) - insetZ * 2f));
+
+            Vector3 oldCenter = boxCol.center;
+            Vector3 oldSize = boxCol.size;
+
+            Undo.RecordObject(boxCol, "Trim Scale-100 Roof BoxCollider");
+            boxCol.enabled = true;
+            boxCol.isTrigger = false;
+            boxCol.center = newCenter;
+            boxCol.size = newSize;
+            EditorUtility.SetDirty(boxCol);
+
+            summary = $"Local center {FmtV3Precise(oldCenter)}->{FmtV3Precise(newCenter)}, size {FmtV3Precise(oldSize)}->{FmtV3Precise(newSize)} (世界厚度 {oldSize.y * sy:F2}m -> {newSize.y * sy:F2}m，保留 Scale sy={sy:F2} 換算)";
+            return true;
+        }
+
+        private static bool TrimWalkableDeckColliderToVisibleRoof(
+            BoxCollider deckBox,
+            Transform bodyRef,
+            RoofSurfaceProfile profile,
+            out string summary)
+        {
+            summary = "";
+            Transform dt = deckBox.transform;
+
+            // 計算在 deckBox 自身 Local Space 下對應的目標頂面與範圍（嚴禁更動任何平台 Transform）
+            // ToppledFacade_WalkableDeck 在本場景為 TiltedNycBody 直接子物件，localPos=0, localRot=Identity, localScale=1
+            float targetTopY = profile.HasHigherTier ? profile.DominantRoofY : profile.MeshBodyMax.y;
+            float targetThick = 0.40f;
+
+            Vector3 bodyTargetMin = new Vector3(profile.MeshBodyMin.x, targetTopY - targetThick, profile.MeshBodyMin.z);
+            Vector3 bodyTargetMax = new Vector3(profile.MeshBodyMax.x, targetTopY, profile.MeshBodyMax.z);
+
+            Matrix4x4 bodyToDeck = dt.worldToLocalMatrix * bodyRef.localToWorldMatrix;
+            Vector3 dMin = new Vector3(float.PositiveInfinity, float.PositiveInfinity, float.PositiveInfinity);
+            Vector3 dMax = new Vector3(float.NegativeInfinity, float.NegativeInfinity, float.NegativeInfinity);
+            for (int sx = 0; sx <= 1; sx++)
+            for (int sy = 0; sy <= 1; sy++)
+            for (int sz = 0; sz <= 1; sz++)
+            {
+                Vector3 bp = new Vector3(
+                    sx == 0 ? bodyTargetMin.x : bodyTargetMax.x,
+                    sy == 0 ? bodyTargetMin.y : bodyTargetMax.y,
+                    sz == 0 ? bodyTargetMin.z : bodyTargetMax.z);
+                Vector3 dp = bodyToDeck.MultiplyPoint3x4(bp);
+                dMin = Vector3.Min(dMin, dp);
+                dMax = Vector3.Max(dMax, dp);
+            }
+
+            Vector3 oldCenter = deckBox.center;
+            Vector3 oldSize = deckBox.size;
+            Vector3 newCenter = (dMin + dMax) * 0.5f;
+            Vector3 newSize = Vector3.Max(dMax - dMin, new Vector3(0.05f, 0.05f, 0.05f));
+
+            Undo.RecordObject(deckBox, "Trim ToppledFacade_WalkableDeck To Visible Low Roof");
+            deckBox.enabled = true;
+            deckBox.isTrigger = false;
+            deckBox.center = newCenter;
+            deckBox.size = newSize;
+            EditorUtility.SetDirty(deckBox);
+
+            summary = $"貼齊低黑屋頂表面 Y_body={targetTopY:F2}m（向下包厚 {targetThick:F2}m）| Local center {FmtV3(oldCenter)}->{FmtV3(newCenter)}, size {FmtV3(oldSize)}->{FmtV3(newSize)}";
+            return true;
+        }
+
+        private static bool TrimBottomCapColliderToVisibleUnderside(
+            BoxCollider capBox,
+            Transform bodyRef,
+            RoofSurfaceProfile profile,
+            out string summary)
+        {
+            summary = "";
+            Transform ct = capBox.transform;
+            float targetThick = 0.35f;
+            Vector3 bodyTargetMin = new Vector3(profile.MeshBodyMin.x, profile.MeshBodyMin.y, profile.MeshBodyMin.z);
+            Vector3 bodyTargetMax = new Vector3(profile.MeshBodyMax.x, profile.MeshBodyMin.y + targetThick, profile.MeshBodyMax.z);
+
+            Matrix4x4 bodyToCap = ct.worldToLocalMatrix * bodyRef.localToWorldMatrix;
+            Vector3 cMin = new Vector3(float.PositiveInfinity, float.PositiveInfinity, float.PositiveInfinity);
+            Vector3 cMax = new Vector3(float.NegativeInfinity, float.NegativeInfinity, float.NegativeInfinity);
+            for (int sx = 0; sx <= 1; sx++)
+            for (int sy = 0; sy <= 1; sy++)
+            for (int sz = 0; sz <= 1; sz++)
+            {
+                Vector3 bp = new Vector3(
+                    sx == 0 ? bodyTargetMin.x : bodyTargetMax.x,
+                    sy == 0 ? bodyTargetMin.y : bodyTargetMax.y,
+                    sz == 0 ? bodyTargetMin.z : bodyTargetMax.z);
+                Vector3 cp = bodyToCap.MultiplyPoint3x4(bp);
+                cMin = Vector3.Min(cMin, cp);
+                cMax = Vector3.Max(cMax, cp);
+            }
+
+            Vector3 oldCenter = capBox.center;
+            Vector3 oldSize = capBox.size;
+            Undo.RecordObject(capBox, "Trim BottomCap BoxCollider");
+            capBox.center = (cMin + cMax) * 0.5f;
+            capBox.size = Vector3.Max(cMax - cMin, new Vector3(0.01f, 0.01f, 0.01f));
+            EditorUtility.SetDirty(capBox);
+
+            summary = $"Local center {FmtV3(oldCenter)}->{FmtV3(capBox.center)}, size {FmtV3(oldSize)}->{FmtV3(capBox.size)}";
+            return true;
+        }
+
+        private static void ComputeColliderBodyRange(Collider col, Transform bodyRef, out Vector3 minB, out Vector3 maxB)
+        {
+            minB = new Vector3(float.PositiveInfinity, float.PositiveInfinity, float.PositiveInfinity);
+            maxB = new Vector3(float.NegativeInfinity, float.NegativeInfinity, float.NegativeInfinity);
+
+            Matrix4x4 worldToBody = bodyRef.worldToLocalMatrix;
+            if (col is BoxCollider bc)
+            {
+                Matrix4x4 toBody = worldToBody * bc.transform.localToWorldMatrix;
+                Vector3 half = bc.size * 0.5f;
+                for (int sx = -1; sx <= 1; sx += 2)
+                for (int sy = -1; sy <= 1; sy += 2)
+                for (int sz = -1; sz <= 1; sz += 2)
+                {
+                    Vector3 bp = toBody.MultiplyPoint3x4(bc.center + new Vector3(half.x * sx, half.y * sy, half.z * sz));
+                    minB = Vector3.Min(minB, bp);
+                    maxB = Vector3.Max(maxB, bp);
+                }
+                return;
+            }
+
+            if (col is MeshCollider mc && mc.sharedMesh != null)
+            {
+                Matrix4x4 toBody = worldToBody * mc.transform.localToWorldMatrix;
+                Bounds mb = mc.sharedMesh.bounds;
+                Vector3 half = mb.extents;
+                for (int sx = -1; sx <= 1; sx += 2)
+                for (int sy = -1; sy <= 1; sy += 2)
+                for (int sz = -1; sz <= 1; sz += 2)
+                {
+                    Vector3 bp = toBody.MultiplyPoint3x4(mb.center + new Vector3(half.x * sx, half.y * sy, half.z * sz));
+                    minB = Vector3.Min(minB, bp);
+                    maxB = Vector3.Max(maxB, bp);
+                }
+                return;
+            }
+
+            Bounds wb = col.bounds;
+            Vector3 we = wb.extents;
+            for (int sx = -1; sx <= 1; sx += 2)
+            for (int sy = -1; sy <= 1; sy += 2)
+            for (int sz = -1; sz <= 1; sz += 2)
+            {
+                Vector3 bp = worldToBody.MultiplyPoint3x4(wb.center + new Vector3(we.x * sx, we.y * sy, we.z * sz));
+                minB = Vector3.Min(minB, bp);
+                maxB = Vector3.Max(maxB, bp);
+            }
+        }
+
+        private static Transform FindTransformByNamePrefix(Scene scene, string prefix)
+        {
+            foreach (GameObject root in scene.GetRootGameObjects())
+            {
+                if (root == null) continue;
+                foreach (Transform tr in root.GetComponentsInChildren<Transform>(true))
+                {
+                    if (tr != null && tr.name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                        return tr;
+                }
+            }
+            return null;
+        }
+
+        private static Transform FindDirectOrChildByPrefix(Transform parent, string prefix)
+        {
+            if (parent == null) return null;
+            foreach (Transform tr in parent.GetComponentsInChildren<Transform>(true))
+            {
+                if (tr != null && tr.name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    return tr;
+            }
+            return null;
+        }
+
+        private static string GetHierarchyPath(Transform t)
+        {
+            if (t == null) return "<null>";
+            var parts = new List<string>();
+            Transform cur = t;
+            while (cur != null)
+            {
+                parts.Add(cur.name);
+                cur = cur.parent;
+            }
+            parts.Reverse();
+            return string.Join("/", parts);
+        }
+
+        private static string FmtV3(Vector3 v)
+        {
+            return $"({v.x:F3}, {v.y:F3}, {v.z:F3})";
+        }
+
+        private static string FmtV3Precise(Vector3 v)
+        {
+            return $"({v.x:F5}, {v.y:F5}, {v.z:F5})";
         }
     }
 }
